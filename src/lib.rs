@@ -17,10 +17,10 @@
 //! # Example
 //!
 //! ```no_run
-//! use fast_downloader::{download, DownloadOptions};
+//! use resumo::{download, DownloadOptions};
 //!
-//! # async fn example() -> Result<(), fast_downloader::Error> {
-//! fast_downloader::init_tracing()?;
+//! # async fn example() -> Result<(), resumo::Error> {
+//! resumo::init_tracing()?;
 //! let report = download(
 //!     "https://example.com/file.bin",
 //!     "file.bin",
