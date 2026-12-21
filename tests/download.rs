@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fast_downloader::{progress_channel, DownloadOptions, Downloader, Error, Phase};
+use resumo::{progress_channel, DownloadOptions, Downloader, Error, Phase};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
