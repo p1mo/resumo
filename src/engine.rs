@@ -1,0 +1,972 @@
+//! Parallel range transfer with a single-connection fallback.
+
+use std::fs::{File, OpenOptions};
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
+use reqwest::{Client, Response, StatusCode};
+use tokio::sync::Mutex;
+use tokio::task::{JoinError, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::Error;
+use crate::http::{
+    accepts_byte_ranges, choose_concurrency, last_modified, parse_content_range,
+    parse_unsatisfied_total, plan_segments, range_header, resume_validator, strong_etag,
+    validators_match, SegmentPlan,
+};
+use crate::progress::{self, Phase};
+use crate::state::{
+    append_suffix, clear_partial, decide_resume, file_is_present, file_size, finalize_download,
+    read_state, snapshot_state, write_state, Resume,
+};
+use crate::{DownloadOptions, DownloadReport, Progress};
+
+const WRITE_BUFFER: usize = 512 * 1024;
+
+struct LiveSegment {
+    start: u64,
+    end: Option<u64>,
+    cursor: AtomicU64,
+}
+
+impl LiveSegment {
+    fn new(plan: SegmentPlan) -> Self {
+        Self {
+            start: plan.start,
+            end: plan.end,
+            cursor: AtomicU64::new(plan.cursor),
+        }
+    }
+
+    fn plan(&self) -> SegmentPlan {
+        SegmentPlan {
+            start: self.start,
+            end: self.end,
+            cursor: self.cursor.load(Ordering::Relaxed),
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.plan().is_complete()
+    }
+}
+
+struct Transfer {
+    client: Client,
+    url: String,
+    partial: PathBuf,
+    state_path: PathBuf,
+    file: Arc<File>,
+    downloaded: AtomicU64,
+    session: AtomicU64,
+    last_sync_mark: AtomicU64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    total: Option<u64>,
+    segments: Vec<Arc<LiveSegment>>,
+    cancel: CancellationToken,
+    options: DownloadOptions,
+    persist_gate: Mutex<Instant>,
+    name: String,
+    started: Instant,
+    resumed_bytes: u64,
+    connections: usize,
+}
+
+pub(crate) async fn download(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    options: &DownloadOptions,
+) -> Result<DownloadReport, Error> {
+    let partial = append_suffix(destination, ".part");
+    let state_path = append_suffix(destination, ".state.json");
+
+    if file_is_present(destination) {
+        let bytes = file_size(destination).unwrap_or(0);
+        let partial = partial.clone();
+        let state_path = state_path.clone();
+        blocking(move || clear_partial(&partial, &state_path)).await??;
+        tracing::debug!(
+            path = %destination.display(),
+            "file already exists, skipping download"
+        );
+        return Ok(DownloadReport {
+            bytes,
+            resumed_bytes: bytes,
+            connections: 0,
+        });
+    }
+
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    blocking(move || std::fs::create_dir_all(&parent)).await??;
+
+    for round in 0..2 {
+        match run_round(client, url, destination, &partial, &state_path, options).await {
+            Err(Error::RemoteChanged) if round == 0 => {
+                let partial = partial.clone();
+                let state_path = state_path.clone();
+                blocking(move || clear_partial(&partial, &state_path)).await??;
+            }
+            other => return other,
+        }
+    }
+    Err(Error::RemoteChanged)
+}
+
+async fn run_round(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    partial: &Path,
+    state_path: &Path,
+    options: &DownloadOptions,
+) -> Result<DownloadReport, Error> {
+    let partial_buf = partial.to_path_buf();
+    let state_buf = state_path.to_path_buf();
+    let url_owned = url.to_owned();
+    let resume = blocking(move || -> Result<Resume, Error> {
+        let saved = read_state(&state_buf)?;
+        Ok(decide_resume(&url_owned, &partial_buf, &state_buf, saved))
+    })
+    .await??;
+
+    match resume {
+        Resume::Finalize => finish_existing(partial, state_path, destination).await,
+        Resume::Fresh => fresh(client, url, destination, partial, state_path, options).await,
+        Resume::Continue {
+            etag,
+            last_modified,
+            total_size,
+            segments,
+        } => {
+            let transfer = open_transfer(
+                client.clone(),
+                url,
+                partial,
+                state_path,
+                options,
+                etag,
+                last_modified,
+                total_size,
+                segments,
+                false,
+            )
+            .await?;
+            drive(transfer, destination, run_segments).await
+        }
+    }
+}
+
+async fn finish_existing(
+    partial: &Path,
+    state_path: &Path,
+    destination: &Path,
+) -> Result<DownloadReport, Error> {
+    let partial = partial.to_path_buf();
+    let state_path = state_path.to_path_buf();
+    let destination = destination.to_path_buf();
+    let bytes = blocking(move || -> Result<u64, Error> {
+        if !partial.exists() {
+            File::create(&partial)?;
+        }
+        finalize_download(&partial, &state_path, &destination)?;
+        Ok(file_size(&destination).unwrap_or(0))
+    })
+    .await??;
+    Ok(DownloadReport {
+        bytes,
+        resumed_bytes: bytes,
+        connections: 0,
+    })
+}
+
+async fn fresh(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    partial: &Path,
+    state_path: &Path,
+    options: &DownloadOptions,
+) -> Result<DownloadReport, Error> {
+    let response = client
+        .get(url)
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        return Err(Error::Status(status));
+    }
+
+    let headers = response.headers().clone();
+    let total = response.content_length();
+    let etag = strong_etag(&headers);
+    let modified = last_modified(&headers);
+    let ranges = accepts_byte_ranges(&headers);
+    let concurrency = choose_concurrency(total, options.concurrency);
+    let parallel = ranges
+        && concurrency > 1
+        && total.is_some_and(|bytes| bytes >= options.parallel_threshold && bytes > 0);
+
+    if total == Some(0) {
+        drop(response);
+        return empty_file(url, destination, partial, state_path, etag, modified).await;
+    }
+
+    if parallel {
+        let total = total.ok_or(Error::Invalid("parallel download without a length"))?;
+        drop(response);
+        let segments = plan_segments(total, concurrency);
+        let transfer = open_transfer(
+            client.clone(),
+            url,
+            partial,
+            state_path,
+            options,
+            etag,
+            modified,
+            Some(total),
+            segments,
+            true,
+        )
+        .await?;
+        return match drive(transfer, destination, run_segments).await {
+            Err(Error::RangesIgnored) => {
+                let partial_buf = partial.to_path_buf();
+                let state_buf = state_path.to_path_buf();
+                blocking(move || clear_partial(&partial_buf, &state_buf)).await??;
+                let mut single = options.clone();
+                single.concurrency = 1;
+                Box::pin(fresh(
+                    client,
+                    url,
+                    destination,
+                    partial,
+                    state_path,
+                    &single,
+                ))
+                .await
+            }
+            other => other,
+        };
+    }
+
+    let segments = vec![SegmentPlan {
+        start: 0,
+        end: total.and_then(|bytes| bytes.checked_sub(1)),
+        cursor: 0,
+    }];
+    let transfer = open_transfer(
+        client.clone(),
+        url,
+        partial,
+        state_path,
+        options,
+        etag,
+        modified,
+        total,
+        segments,
+        true,
+    )
+    .await?;
+    let transfer = Arc::new(transfer);
+    let segment = Arc::clone(&transfer.segments[0]);
+    let body = stream_response(Arc::clone(&transfer), segment, response, total);
+    drive_with(transfer, destination, body).await
+}
+
+async fn empty_file(
+    url: &str,
+    destination: &Path,
+    partial: &Path,
+    state_path: &Path,
+    etag: Option<String>,
+    modified: Option<String>,
+) -> Result<DownloadReport, Error> {
+    let url = url.to_owned();
+    let partial = partial.to_path_buf();
+    let state_path = state_path.to_path_buf();
+    let destination = destination.to_path_buf();
+    blocking(move || -> Result<(), Error> {
+        let file = File::create(&partial)?;
+        file.sync_all()?;
+        drop(file);
+        let state = snapshot_state(
+            &url,
+            etag.as_deref(),
+            modified.as_deref(),
+            Some(0),
+            true,
+            &[],
+        );
+        write_state(&state_path, &state)?;
+        finalize_download(&partial, &state_path, &destination)?;
+        Ok(())
+    })
+    .await??;
+    Ok(DownloadReport {
+        bytes: 0,
+        resumed_bytes: 0,
+        connections: 1,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_transfer(
+    client: Client,
+    url: &str,
+    partial: &Path,
+    state_path: &Path,
+    options: &DownloadOptions,
+    etag: Option<String>,
+    modified: Option<String>,
+    total: Option<u64>,
+    segments: Vec<SegmentPlan>,
+    truncate: bool,
+) -> Result<Transfer, Error> {
+    let partial_buf = partial.to_path_buf();
+    let file = blocking(move || open_partial(&partial_buf, total, truncate)).await??;
+    let resumed_bytes = segments
+        .iter()
+        .map(|segment| segment.cursor.saturating_sub(segment.start))
+        .sum();
+    let live: Vec<Arc<LiveSegment>> = segments
+        .into_iter()
+        .map(|plan| Arc::new(LiveSegment::new(plan)))
+        .collect();
+    let connections = live
+        .iter()
+        .filter(|segment| !segment.is_complete())
+        .count()
+        .max(1);
+    let transfer = Transfer {
+        client,
+        url: url.to_owned(),
+        partial: partial.to_path_buf(),
+        state_path: state_path.to_path_buf(),
+        file,
+        downloaded: AtomicU64::new(resumed_bytes),
+        session: AtomicU64::new(0),
+        last_sync_mark: AtomicU64::new(resumed_bytes),
+        etag,
+        last_modified: modified,
+        total,
+        segments: live,
+        cancel: CancellationToken::new(),
+        options: options.clone(),
+        persist_gate: Mutex::new(Instant::now() - Duration::from_secs(60)),
+        name: file_label(partial),
+        started: Instant::now(),
+        resumed_bytes,
+        connections,
+    };
+    persist(&transfer, false).await?;
+    Ok(transfer)
+}
+
+fn open_partial(path: &Path, total: Option<u64>, truncate: bool) -> Result<Arc<File>, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    if truncate {
+        file.set_len(0)?;
+    }
+    if let Some(total) = total {
+        if file.metadata()?.len() < total {
+            file.set_len(total)?;
+        }
+    }
+    Ok(Arc::new(file))
+}
+
+async fn drive<F, Fut>(
+    transfer: Transfer,
+    destination: &Path,
+    start: F,
+) -> Result<DownloadReport, Error>
+where
+    F: FnOnce(Arc<Transfer>) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    let transfer = Arc::new(transfer);
+    let work = start(Arc::clone(&transfer));
+    drive_with(transfer, destination, work).await
+}
+
+async fn drive_with(
+    transfer: Arc<Transfer>,
+    destination: &Path,
+    work: impl Future<Output = Result<(), Error>>,
+) -> Result<DownloadReport, Error> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_ticker(&transfer, &stop);
+    let result = work.await;
+    stop.store(true, Ordering::Relaxed);
+    if let Some(ticker) = ticker {
+        ticker.abort();
+        let _ = ticker.await;
+    }
+
+    let report = match result {
+        Ok(()) => complete(Arc::clone(&transfer), destination).await,
+        Err(error) => Err(remember(&transfer, error).await),
+    };
+    let phase = match &report {
+        Ok(_) => Phase::Completed,
+        Err(error) if error.is_retryable() => Phase::Interrupted,
+        Err(_) => Phase::Failed,
+    };
+    emit_phase(&transfer, phase).await;
+    report
+}
+
+fn spawn_ticker(
+    transfer: &Arc<Transfer>,
+    stop: &Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if matches!(transfer.options.progress, Progress::Off) {
+        return None;
+    }
+    let transfer = Arc::clone(transfer);
+    let stop = Arc::clone(stop);
+    Some(tokio::spawn(async move {
+        emit_phase(&transfer, Phase::Downloading).await;
+        let interval = transfer
+            .options
+            .progress_interval
+            .max(Duration::from_millis(50));
+        while !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(interval).await;
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            emit_phase(&transfer, Phase::Downloading).await;
+        }
+    }))
+}
+
+async fn complete(transfer: Arc<Transfer>, destination: &Path) -> Result<DownloadReport, Error> {
+    if let Some(total) = transfer.total {
+        let got = transfer.downloaded.load(Ordering::Relaxed);
+        if got != total {
+            return Err(remember(
+                &transfer,
+                Error::Incomplete {
+                    expected: total,
+                    got,
+                },
+            )
+            .await);
+        }
+    } else if transfer.downloaded.load(Ordering::Relaxed) == 0 {
+        return Err(remember(&transfer, Error::Empty).await);
+    }
+
+    let file = Arc::clone(&transfer.file);
+    blocking(move || file.sync_all()).await??;
+    persist(&transfer, true).await?;
+
+    let partial = transfer.partial.clone();
+    let state_path = transfer.state_path.clone();
+    let destination = destination.to_path_buf();
+    let bytes = transfer.downloaded.load(Ordering::Relaxed);
+    let resumed_bytes = transfer.resumed_bytes;
+    let connections = transfer.connections;
+    drop(transfer);
+    blocking(move || finalize_download(&partial, &state_path, &destination)).await??;
+    Ok(DownloadReport {
+        bytes,
+        resumed_bytes,
+        connections,
+    })
+}
+
+async fn remember(transfer: &Transfer, error: Error) -> Error {
+    if matches!(
+        error,
+        Error::RemoteChanged | Error::RangesIgnored | Error::Cancelled
+    ) {
+        return error;
+    }
+    if let Err(persist_error) = persist(transfer, false).await {
+        tracing::debug!(error = %persist_error, "could not persist resume state");
+    }
+    error
+}
+
+async fn run_segments(transfer: Arc<Transfer>) -> Result<(), Error> {
+    let mut tasks = JoinSet::new();
+    for segment in &transfer.segments {
+        if segment.is_complete() {
+            continue;
+        }
+        let transfer = Arc::clone(&transfer);
+        let segment = Arc::clone(segment);
+        tasks.spawn(async move { download_segment(transfer, segment).await });
+    }
+    if tasks.is_empty() {
+        return Ok(());
+    }
+
+    let mut first_error = None;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(Error::Cancelled)) => {}
+            Ok(Err(error)) => {
+                transfer.cancel.cancel();
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(error) => {
+                transfer.cancel.cancel();
+                if first_error.is_none() {
+                    first_error = Some(worker_error(error));
+                }
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+async fn download_segment(transfer: Arc<Transfer>, segment: Arc<LiveSegment>) -> Result<(), Error> {
+    let mut no_progress = 0_u32;
+    let mut failures = 0_u32;
+    loop {
+        if transfer.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if segment.is_complete() {
+            return Ok(());
+        }
+
+        let before = segment.cursor.load(Ordering::Relaxed);
+        match download_segment_once(&transfer, &segment).await {
+            Ok(()) if segment.end.is_none() || segment.is_complete() => return Ok(()),
+            Ok(()) => {}
+            Err(error @ (Error::Cancelled | Error::RemoteChanged | Error::RangesIgnored)) => {
+                return Err(error);
+            }
+            Err(error)
+                if error.is_retryable()
+                    && transfer.options.retries > 0
+                    && failures < transfer.options.retries.saturating_mul(8) =>
+            {
+                let after = segment.cursor.load(Ordering::Relaxed);
+                if after > before {
+                    no_progress = 0;
+                } else {
+                    no_progress += 1;
+                    if no_progress >= transfer.options.retries {
+                        return Err(error);
+                    }
+                }
+                failures += 1;
+                let shift = failures.min(5);
+                let backoff = Duration::from_millis(200_u64.saturating_mul(1_u64 << shift));
+                tokio::select! {
+                    biased;
+                    _ = transfer.cancel.cancelled() => return Err(Error::Cancelled),
+                    () = tokio::time::sleep(backoff) => {}
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn download_segment_once(
+    transfer: &Arc<Transfer>,
+    segment: &Arc<LiveSegment>,
+) -> Result<(), Error> {
+    let cursor = segment.cursor.load(Ordering::Relaxed);
+    let covers_all = cursor == 0
+        && segment.start == 0
+        && match segment.end {
+            None => transfer.total.is_none(),
+            Some(end) => transfer
+                .total
+                .is_some_and(|total| total > 0 && end.saturating_add(1) == total),
+        };
+
+    let mut request = transfer
+        .client
+        .get(&transfer.url)
+        .header(ACCEPT_ENCODING, "identity");
+    if !covers_all {
+        request = request.header(RANGE, range_header(cursor, segment.end));
+        if let Some(validator) =
+            resume_validator(transfer.etag.as_deref(), transfer.last_modified.as_deref())
+        {
+            request = request.header(IF_RANGE, validator);
+        }
+    }
+
+    let response = request.send().await?;
+    let status = response.status();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return handle_unsatisfied(transfer, segment, &response);
+    }
+    if status == StatusCode::OK {
+        if covers_all {
+            let expected = response.content_length().or(transfer.total);
+            if transfer
+                .total
+                .zip(response.content_length())
+                .is_some_and(|(total, length)| total != length)
+            {
+                return Err(Error::Invalid("content-length does not match object size"));
+            }
+            return stream_response(
+                Arc::clone(transfer),
+                Arc::clone(segment),
+                response,
+                expected,
+            )
+            .await;
+        }
+        if cursor == 0 && segment.start == 0 {
+            return Err(Error::RangesIgnored);
+        }
+        return Err(Error::RemoteChanged);
+    }
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(Error::Status(status));
+    }
+
+    let headers = response.headers().clone();
+    if !validators_match(
+        &headers,
+        transfer.etag.as_deref(),
+        transfer.last_modified.as_deref(),
+    ) {
+        return Err(Error::RemoteChanged);
+    }
+    let (start, end, total) =
+        parse_content_range(&headers).ok_or(Error::Invalid("missing or invalid content-range"))?;
+    if start != cursor {
+        return Err(Error::RemoteChanged);
+    }
+    if let Some(segment_end) = segment.end {
+        if end > segment_end {
+            return Err(Error::Invalid(
+                "content-range exceeds the requested segment",
+            ));
+        }
+    }
+    if let (Some(previous), Some(total)) = (transfer.total, total) {
+        if previous != total {
+            return Err(Error::RemoteChanged);
+        }
+    }
+    let expected = end
+        .checked_sub(start)
+        .and_then(|len| len.checked_add(1))
+        .ok_or(Error::Invalid("range length overflow"))?;
+    stream_response(
+        Arc::clone(transfer),
+        Arc::clone(segment),
+        response,
+        Some(expected),
+    )
+    .await
+}
+
+fn handle_unsatisfied(
+    transfer: &Transfer,
+    segment: &LiveSegment,
+    response: &Response,
+) -> Result<(), Error> {
+    let headers = response.headers();
+    if !validators_match(
+        headers,
+        transfer.etag.as_deref(),
+        transfer.last_modified.as_deref(),
+    ) {
+        return Err(Error::RemoteChanged);
+    }
+    let cursor = segment.cursor.load(Ordering::Relaxed);
+    if segment
+        .end
+        .is_some_and(|end| cursor == end.saturating_add(1))
+    {
+        return Ok(());
+    }
+    // Unknown-length body: 416 means the cursor is already at EOF.
+    if segment.end.is_none() && parse_unsatisfied_total(headers) == Some(cursor) {
+        return Ok(());
+    }
+    Err(Error::RemoteChanged)
+}
+
+async fn stream_response(
+    transfer: Arc<Transfer>,
+    segment: Arc<LiveSegment>,
+    mut response: Response,
+    expected: Option<u64>,
+) -> Result<(), Error> {
+    let mut offset = segment.cursor.load(Ordering::Relaxed);
+    let mut pending = Vec::with_capacity(WRITE_BUFFER);
+    let mut written = 0_u64;
+
+    loop {
+        if expected.is_some_and(|expected| written >= expected) {
+            break;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = transfer.cancel.cancelled() => {
+                flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+                return Err(Error::Cancelled);
+            }
+            result = tokio::time::timeout(transfer.options.stall_timeout, response.chunk()) => result,
+        };
+        let chunk = match next {
+            Err(_) => {
+                flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+                return Err(Error::Stalled(transfer.options.stall_timeout));
+            }
+            Ok(Err(error)) => {
+                flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+                return Err(error.into());
+            }
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+        };
+
+        let room = expected.map(|expected| expected.saturating_sub(written + pending.len() as u64));
+        let chunk = if let Some(room) = room {
+            if room == 0 {
+                break;
+            }
+            if (chunk.len() as u64) > room {
+                chunk.slice(..room as usize)
+            } else {
+                chunk
+            }
+        } else {
+            chunk
+        };
+
+        if !pending.is_empty() && pending.len() + chunk.len() > WRITE_BUFFER {
+            let bytes = std::mem::take(&mut pending);
+            let length = bytes.len() as u64;
+            write_at(Arc::clone(&transfer.file), bytes, offset).await?;
+            offset += length;
+            written += length;
+            note_progress(&transfer, &segment, offset, length).await?;
+            pending = Vec::with_capacity(WRITE_BUFFER);
+        }
+
+        if chunk.len() >= WRITE_BUFFER {
+            let length = chunk.len() as u64;
+            write_at(Arc::clone(&transfer.file), chunk, offset).await?;
+            offset += length;
+            written += length;
+            note_progress(&transfer, &segment, offset, length).await?;
+        } else {
+            pending.extend_from_slice(&chunk);
+        }
+    }
+
+    if !pending.is_empty() {
+        flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+    }
+
+    if let Some(expected) = expected {
+        if written != expected {
+            return Err(Error::Incomplete {
+                expected,
+                got: written,
+            });
+        }
+    }
+    let _ = offset;
+    Ok(())
+}
+
+async fn flush_pending(
+    transfer: &Arc<Transfer>,
+    segment: &Arc<LiveSegment>,
+    pending: &mut Vec<u8>,
+    offset: &mut u64,
+    written: &mut u64,
+) -> Result<(), Error> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let bytes = std::mem::take(pending);
+    let length = bytes.len() as u64;
+    write_at(Arc::clone(&transfer.file), bytes, *offset).await?;
+    *offset += length;
+    *written += length;
+    note_progress(transfer, segment, *offset, length).await
+}
+
+async fn note_progress(
+    transfer: &Transfer,
+    segment: &LiveSegment,
+    cursor: u64,
+    written: u64,
+) -> Result<(), Error> {
+    segment.cursor.store(cursor, Ordering::Relaxed);
+    transfer.downloaded.fetch_add(written, Ordering::Relaxed);
+    transfer.session.fetch_add(written, Ordering::Relaxed);
+    maybe_sync(transfer).await?;
+    persist_throttled(transfer).await;
+    Ok(())
+}
+
+async fn maybe_sync(transfer: &Transfer) -> Result<(), Error> {
+    let Some(interval) = transfer.options.sync_interval else {
+        return Ok(());
+    };
+    if interval == 0 {
+        return Ok(());
+    }
+    let now = transfer.downloaded.load(Ordering::Relaxed);
+    let previous = transfer.last_sync_mark.load(Ordering::Relaxed);
+    if now.saturating_sub(previous) < interval {
+        return Ok(());
+    }
+    if transfer
+        .last_sync_mark
+        .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let file = Arc::clone(&transfer.file);
+    blocking(move || file.sync_data()).await??;
+    Ok(())
+}
+
+async fn persist_throttled(transfer: &Transfer) {
+    {
+        let last = transfer.persist_gate.lock().await;
+        if last.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+    }
+    let _ = persist(transfer, false).await;
+}
+
+async fn persist(transfer: &Transfer, completed: bool) -> Result<(), Error> {
+    let mut last = transfer.persist_gate.lock().await;
+    let segments: Vec<SegmentPlan> = transfer
+        .segments
+        .iter()
+        .map(|segment| segment.plan())
+        .collect();
+    let state = snapshot_state(
+        &transfer.url,
+        transfer.etag.as_deref(),
+        transfer.last_modified.as_deref(),
+        transfer.total,
+        completed,
+        &segments,
+    );
+    let path = transfer.state_path.clone();
+    *last = Instant::now();
+    drop(last);
+    blocking(move || write_state(&path, &state)).await??;
+    Ok(())
+}
+
+async fn emit_phase(transfer: &Transfer, phase: Phase) {
+    let update = progress::sample(
+        &transfer.name,
+        transfer.downloaded.load(Ordering::Relaxed),
+        transfer.total,
+        transfer.session.load(Ordering::Relaxed),
+        transfer.started.elapsed(),
+        phase,
+    );
+    progress::emit(&transfer.options.progress, update).await;
+}
+
+async fn write_at(
+    file: Arc<File>,
+    data: impl AsRef<[u8]> + Send + 'static,
+    offset: u64,
+) -> Result<(), Error> {
+    blocking(move || write_all_at(file.as_ref(), data.as_ref(), offset)).await??;
+    Ok(())
+}
+
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let written = write_offset(file, buf, offset)?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "positioned write returned 0",
+            ));
+        }
+        buf = &buf[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_offset(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_offset(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_offset(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write(buf)
+}
+
+fn file_label(path: &Path) -> String {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned());
+    if let Some(stripped) = name.strip_suffix(".part") {
+        let length = stripped.len();
+        name.truncate(length);
+    }
+    name
+}
+
+fn worker_error(error: JoinError) -> Error {
+    Error::Worker(error.to_string())
+}
+
+async fn blocking<T, F>(work: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => Ok(value),
+        Err(error) => Err(worker_error(error)),
+    }
+}
