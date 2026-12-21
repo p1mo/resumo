@@ -1,10 +1,10 @@
-# fast_downloader
+# resumo
 
 Resumable HTTP download library. Silent unless you opt into a tracing progress
 bar or a channel of structured updates.
 
 ```rust
-use fast_downloader::{progress_channel, DownloadOptions, Downloader};
+use resumo::{progress_channel, DownloadOptions, Downloader};
 
 let downloader = Downloader::new()?;
 

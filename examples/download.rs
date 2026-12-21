@@ -6,7 +6,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use fast_downloader::{download, init_tracing, DownloadOptions};
+use resumo::{download, init_tracing, DownloadOptions};
 
 #[tokio::main]
 async fn main() -> ExitCode {
