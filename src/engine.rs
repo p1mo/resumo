@@ -2,12 +2,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io;
+use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use tokio::sync::Mutex;
@@ -825,102 +826,104 @@ async fn stream_response(
     mut response: Response,
     expected: Option<u64>,
 ) -> Result<(), Error> {
-    let mut offset = segment.cursor.load(Ordering::Relaxed);
-    let mut pending = Vec::with_capacity(WRITE_BUFFER);
-    let mut written = 0_u64;
+    let mut writer = SegmentWriter::open(&transfer, &segment).await?;
 
     loop {
-        if expected.is_some_and(|expected| written >= expected) {
+        if expected.is_some_and(|expected| writer.received() >= expected) {
             break;
         }
         let next = tokio::select! {
             biased;
             _ = transfer.cancel.cancelled() => {
-                flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+                writer.flush(&transfer, &segment).await?;
                 return Err(Error::Cancelled);
             }
             result = tokio::time::timeout(transfer.options.stall_timeout, response.chunk()) => result,
         };
-        let chunk = match next {
+        let mut chunk = match next {
             Err(_) => {
-                flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+                writer.flush(&transfer, &segment).await?;
                 return Err(Error::Stalled(transfer.options.stall_timeout));
             }
             Ok(Err(error)) => {
-                flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
+                writer.flush(&transfer, &segment).await?;
                 return Err(error.into());
             }
             Ok(Ok(None)) => break,
             Ok(Ok(Some(chunk))) => chunk,
         };
 
-        let room = expected.map(|expected| expected.saturating_sub(written + pending.len() as u64));
-        let chunk = if let Some(room) = room {
-            if room == 0 {
-                break;
-            }
+        if let Some(expected) = expected {
+            let room = expected.saturating_sub(writer.received());
             if (chunk.len() as u64) > room {
-                chunk.slice(..room as usize)
-            } else {
-                chunk
+                chunk.truncate(room as usize);
             }
-        } else {
-            chunk
-        };
-
-        if !pending.is_empty() && pending.len() + chunk.len() > WRITE_BUFFER {
-            let bytes = std::mem::take(&mut pending);
-            let length = bytes.len() as u64;
-            write_at(Arc::clone(&transfer.file), bytes, offset).await?;
-            offset += length;
-            written += length;
-            note_progress(&transfer, &segment, offset, length).await?;
-            pending = Vec::with_capacity(WRITE_BUFFER);
         }
 
-        if chunk.len() >= WRITE_BUFFER {
-            let length = chunk.len() as u64;
-            write_at(Arc::clone(&transfer.file), chunk, offset).await?;
-            offset += length;
-            written += length;
-            note_progress(&transfer, &segment, offset, length).await?;
-        } else {
-            pending.extend_from_slice(&chunk);
+        writer.push(chunk);
+        if writer.buffered >= WRITE_BUFFER {
+            writer.flush(&transfer, &segment).await?;
         }
     }
 
-    if !pending.is_empty() {
-        flush_pending(&transfer, &segment, &mut pending, &mut offset, &mut written).await?;
-    }
+    writer.flush(&transfer, &segment).await?;
 
     if let Some(expected) = expected {
-        if written != expected {
+        if writer.written != expected {
             return Err(Error::Incomplete {
                 expected,
-                got: written,
+                got: writer.written,
             });
         }
     }
-    let _ = offset;
     Ok(())
 }
 
-async fn flush_pending(
-    transfer: &Arc<Transfer>,
-    segment: &Arc<LiveSegment>,
-    pending: &mut Vec<u8>,
-    offset: &mut u64,
-    written: &mut u64,
-) -> Result<(), Error> {
-    if pending.is_empty() {
-        return Ok(());
+struct SegmentWriter {
+    file: Arc<File>,
+    chunks: Vec<Bytes>,
+    buffered: usize,
+    offset: u64,
+    written: u64,
+}
+
+impl SegmentWriter {
+    async fn open(transfer: &Transfer, segment: &LiveSegment) -> Result<Self, Error> {
+        let path = transfer.partial.clone();
+        let file = blocking(move || OpenOptions::new().write(true).open(path)).await??;
+        Ok(Self {
+            file: Arc::new(file),
+            chunks: Vec::new(),
+            buffered: 0,
+            offset: segment.cursor.load(Ordering::Relaxed),
+            written: 0,
+        })
     }
-    let bytes = std::mem::take(pending);
-    let length = bytes.len() as u64;
-    write_at(Arc::clone(&transfer.file), bytes, *offset).await?;
-    *offset += length;
-    *written += length;
-    note_progress(transfer, segment, *offset, length).await
+
+    fn received(&self) -> u64 {
+        self.written + self.buffered as u64
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if !chunk.is_empty() {
+            self.buffered += chunk.len();
+            self.chunks.push(chunk);
+        }
+    }
+
+    async fn flush(&mut self, transfer: &Transfer, segment: &LiveSegment) -> Result<(), Error> {
+        if self.chunks.is_empty() {
+            return Ok(());
+        }
+        let file = Arc::clone(&self.file);
+        let chunks = std::mem::take(&mut self.chunks);
+        let offset = self.offset;
+        blocking(move || write_chunks(&file, &chunks, offset)).await??;
+        let length = std::mem::take(&mut self.buffered) as u64;
+        self.offset += length;
+        self.written += length;
+        note_progress(transfer, segment, self.offset, length).await
+    }
 }
 
 async fn note_progress(
@@ -981,17 +984,23 @@ async fn sync_segments(transfer: &Transfer) -> Result<(), Error> {
 }
 
 async fn persist_throttled(transfer: &Transfer) {
-    {
-        let last = transfer.persist_gate.lock().await;
-        if last.elapsed() < Duration::from_secs(1) {
-            return;
-        }
+    let Ok(mut last) = transfer.persist_gate.try_lock() else {
+        return;
+    };
+    if last.elapsed() < Duration::from_secs(1) {
+        return;
     }
-    let _ = persist(transfer, false).await;
+    *last = Instant::now();
+    let _ = save_state(transfer, false).await;
 }
 
 async fn persist(transfer: &Transfer, completed: bool) -> Result<(), Error> {
     let mut last = transfer.persist_gate.lock().await;
+    *last = Instant::now();
+    save_state(transfer, completed).await
+}
+
+async fn save_state(transfer: &Transfer, completed: bool) -> Result<(), Error> {
     let only_synced = !completed && sync_interval(transfer).is_some();
     let segments: Vec<SegmentPlan> = transfer
         .segments
@@ -1013,8 +1022,6 @@ async fn persist(transfer: &Transfer, completed: bool) -> Result<(), Error> {
         &segments,
     );
     let path = transfer.state_path.clone();
-    *last = Instant::now();
-    drop(last);
     blocking(move || write_state(&path, &state)).await??;
     Ok(())
 }
@@ -1031,48 +1038,24 @@ async fn emit_phase(transfer: &Transfer, phase: Phase) {
     progress::emit(&transfer.options.progress, update).await;
 }
 
-async fn write_at(
-    file: Arc<File>,
-    data: impl AsRef<[u8]> + Send + 'static,
-    offset: u64,
-) -> Result<(), Error> {
-    blocking(move || write_all_at(file.as_ref(), data.as_ref(), offset)).await??;
-    Ok(())
-}
-
-fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
-    while !buf.is_empty() {
-        let written = write_offset(file, buf, offset)?;
-        if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "positioned write returned 0",
-            ));
+fn write_chunks(mut file: &File, chunks: &[Bytes], offset: u64) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
+    let mut remaining = slices.as_mut_slice();
+    while !remaining.is_empty() {
+        match file.write_vectored(remaining) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "vectored write returned 0",
+                ))
+            }
+            Ok(written) => IoSlice::advance_slices(&mut remaining, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        buf = &buf[written..];
-        offset += written as u64;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn write_offset(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.write_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn write_offset(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    file.seek_write(buf, offset)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn write_offset(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut file = file.try_clone()?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.write(buf)
 }
 
 fn file_label(path: &Path) -> String {
