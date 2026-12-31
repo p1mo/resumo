@@ -1,12 +1,12 @@
 //! `cargo run --example download -- <url> <destination>`
 //!
-//! Draws a one-line progress bar on stderr. Omit the subscriber and pass
+//! Draws a one-line progress bar on stderr. Pass
 //! [`DownloadOptions::channel`] when another task owns the UI.
 
 use std::env;
 use std::process::ExitCode;
 
-use resumo::{download, init_tracing, DownloadOptions};
+use resumo::{download, print_status, DownloadOptions};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -16,12 +16,8 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    if let Err(error) = init_tracing() {
-        eprintln!("tracing: {error}");
-        return ExitCode::from(2);
-    }
-
-    match download(&url, &destination, DownloadOptions::tracing()).await {
+    let options = DownloadOptions::status(|status| print_status(&status));
+    match download(&url, &destination, options).await {
         Ok(report) => {
             eprintln!(
                 "\nsaved {destination} ({} bytes, {} connections, resumed {})",

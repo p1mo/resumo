@@ -47,13 +47,19 @@ jobs:
       - name: Show Rust version and target
         run: rustc +stable --version --verbose
 
-      - name: Lint with clippy, warnings are errors
+      - name: Lint without features, warnings are errors
+        run: cargo +stable clippy --all-targets -- -D warnings
+
+      - name: Lint with all features, warnings are errors
         run: cargo +stable clippy --all-targets --all-features -- -D warnings
 
       - name: Build library, tests and examples
         run: cargo +stable build --all-targets --all-features
 
-      - name: Run unit and download tests
+      - name: Run tests without features
+        run: cargo +stable test --lib --tests
+
+      - name: Run tests with all features
         run: cargo +stable test --all-features --lib --tests
 
       - name: Run documentation examples

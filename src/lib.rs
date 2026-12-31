@@ -10,21 +10,21 @@
 //!   `Accept-Ranges: bytes`
 //! - retries stall and disconnect from the last committed offset
 //!
-//! Progress is off unless you opt in. [`DownloadOptions::tracing`] draws a
-//! one-line bar through [`init_tracing`]. [`DownloadOptions::channel`] pushes
-//! [`ProgressUpdate`] values for your own UI.
+//! Progress is off unless you opt in. [`DownloadOptions::status`] calls your
+//! function and [`DownloadOptions::channel`] pushes [`ProgressUpdate`] values
+//! for your own UI. The `tracing` feature adds `DownloadOptions::tracing`,
+//! which emits events for your own subscriber.
 //!
 //! # Example
 //!
 //! ```no_run
-//! use resumo::{download, DownloadOptions};
+//! use resumo::{download, print_status, DownloadOptions};
 //!
 //! # async fn example() -> Result<(), resumo::Error> {
-//! resumo::init_tracing()?;
 //! let report = download(
 //!     "https://example.com/file.bin",
 //!     "file.bin",
-//!     DownloadOptions::tracing(),
+//!     DownloadOptions::status(|status| print_status(&status)),
 //! )
 //! .await?;
 //! assert!(report.bytes > 0);
@@ -41,9 +41,9 @@ mod progress;
 mod state;
 
 pub use error::Error;
-pub use progress::{
-    init_tracing, progress_channel, Phase, Progress, ProgressFormat, ProgressUpdate,
-};
+#[cfg(feature = "tracing")]
+pub use progress::ProgressWriter;
+pub use progress::{print_status, progress_channel, Phase, Progress, ProgressUpdate};
 
 use std::path::Path;
 use std::time::Duration;
@@ -103,6 +103,7 @@ impl Default for DownloadOptions {
 
 impl DownloadOptions {
     /// Progress bar through the `download_progress` tracing target.
+    #[cfg(feature = "tracing")]
     pub fn tracing() -> Self {
         Self {
             progress: Progress::Tracing,
@@ -131,6 +132,20 @@ impl DownloadOptions {
     pub fn with_parallel_threshold(mut self, bytes: u64) -> Self {
         self.parallel_threshold = bytes;
         self
+    }
+
+    pub fn status<F>(status: F) -> Self
+    where
+        F: Fn(ProgressUpdate) + Send + Sync + 'static,
+    {
+        Self::default().with_status(status)
+    }
+
+    pub fn with_status<F>(self, status: F) -> Self
+    where
+        F: Fn(ProgressUpdate) + Send + Sync + 'static,
+    {
+        self.with_progress(Progress::Status(std::sync::Arc::new(status)))
     }
 
     /// Replace the progress sink.
@@ -189,7 +204,7 @@ impl Downloader {
     /// Download `url` to `destination`, resuming a partial file when one exists.
     ///
     /// A non-empty destination is left untouched. Progress is silent; use
-    /// [`Self::download_with`] to opt into tracing or a channel.
+    /// [`Self::download_with`] to opt into progress reporting.
     ///
     /// # Errors
     ///

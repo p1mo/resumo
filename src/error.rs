@@ -50,10 +50,6 @@ pub enum Error {
     #[error("worker failed: {0}")]
     Worker(String),
 
-    /// [`crate::init_tracing`] was called twice.
-    #[error("tracing subscriber is already installed")]
-    TracingInitialized,
-
     /// State or a header was present but not usable.
     #[error("{0}")]
     Invalid(&'static str),
@@ -89,7 +85,6 @@ impl Error {
             | Self::Empty
             | Self::Cancelled
             | Self::Worker(_)
-            | Self::TracingInitialized
             | Self::Invalid(_) => false,
         }
     }

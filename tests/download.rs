@@ -304,6 +304,7 @@ async fn empty_object_is_a_successful_empty_file() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"");
 }
 
+#[cfg(feature = "tracing")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tracing_progress_is_optional() {
     let body = pattern(8_000);

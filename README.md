@@ -15,42 +15,157 @@ Resume interrupted transfers. Split large files across parallel connections. Kee
 
 ---
 
-## Overview
-
-`resumo` is an asynchronous Rust library for downloading files over HTTP without starting from zero every time a transfer gets interrupted.
-
-It keeps track of partial downloads, resumes from committed byte offsets, and can split large files into parallel HTTP range requests when the server supports them. Progress reporting is completely opt-in: use a compact tracing progress bar, consume structured updates in your own UI, or keep the downloader silent.
-
-The API is intentionally small. Create a [`Downloader`](https://docs.rs/resumo/latest/resumo/struct.Downloader.html), reuse it for as many transfers as you need, and let `resumo` handle the transfer state.
+`resumo` is an async Rust library for HTTP downloads that resume where they stopped.
 
 ## Features
 
-- **Resumable downloads** — interrupted transfers keep their partial data and state so the next call can continue instead of starting over.
-- **Parallel range requests** — large files can be split across multiple HTTP/1 connections when the server advertises byte-range support and a resource validator.
-- **Automatic concurrency** — choose a connection count yourself or let `resumo` scale it according to the remote file size.
-- **Retry-aware transfers** — recover from stalls and transient connection failures, continuing from the last committed offset.
-- **Validator-aware state** — use remote resource validators to avoid combining bytes from different versions of a file.
-- **Opt-in progress** — stay silent, render a one-line tracing bar, or receive structured progress updates for a custom interface.
-- **Runtime-friendly writes** — coalesce body chunks into 512 KiB writes and move blocking file operations off the async runtime.
-- **Controlled disk syncing** — sync once when the download finishes by default, or configure periodic syncing when power-loss durability matters.
-- **Reusable HTTP client** — reuse one downloader across multiple files or provide your own `reqwest::Client`.
-- **No unsafe code** — the crate forbids unsafe Rust.
+- ⏯️ Resume interrupted downloads
+- ⚡ Parallel range requests with automatic connection count
+- 🔁 Retries for stalls, disconnects and temporary server errors
+- 🛡️ `ETag` / `Last-Modified` checks against changed remote files
+- 📊 Progress through a callback, a channel or `tracing`
+- 📟 One-line progress bar that fits the terminal
+- 💾 Optional periodic disk syncing
+- 🔌 Bring your own `reqwest::Client`
+- 🦀 No unsafe code, Rust 1.85+
 
 ## Installation
 
-Add `resumo` and Tokio to your `Cargo.toml`:
-
 ```toml
 [dependencies]
-resumo = "0.1.1"
+resumo = "0.1.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-`resumo` requires **Rust 1.85** or newer.
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `tracing` | off | `DownloadOptions::tracing`, `Progress::Tracing`, `ProgressWriter` |
 
-## Quick start
+## Examples
 
-Create a downloader once and reuse it for multiple transfers:
+### Download a file
+
+```rust
+use resumo::Downloader;
+
+#[tokio::main]
+async fn main() -> Result<(), resumo::Error> {
+    let report = Downloader::new()?
+        .download("https://example.com/archive.zip", "archive.zip")
+        .await?;
+
+    println!("{} bytes, {} resumed", report.bytes, report.resumed_bytes);
+    Ok(())
+}
+```
+
+### One-off download with a progress bar
+
+```rust
+use resumo::{download, print_status, DownloadOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), resumo::Error> {
+    let options = DownloadOptions::status(|status| print_status(&status));
+    download("https://example.com/archive.zip", "archive.zip", options).await?;
+    Ok(())
+}
+```
+
+### Status function
+
+```rust
+use resumo::{download, DownloadOptions, ProgressUpdate};
+
+fn status(status: ProgressUpdate) {
+    if let Some(fraction) = status.fraction() {
+        eprint!("\r{} {:.0}%", status.name, fraction * 100.0);
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), resumo::Error> {
+    let options = DownloadOptions::status(status);
+    download("https://example.com/archive.zip", "archive.zip", options).await?;
+    Ok(())
+}
+```
+
+### Channel
+
+```rust
+use resumo::{print_status, progress_channel, DownloadOptions, Downloader};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (sender, mut receiver) = progress_channel(32);
+    let downloader = Downloader::new()?;
+
+    let task = tokio::spawn(async move {
+        let options = DownloadOptions::channel(sender);
+        downloader
+            .download_with("https://example.com/archive.zip", "archive.zip", options)
+            .await
+    });
+
+    while let Some(update) = receiver.recv().await {
+        print_status(&update);
+    }
+
+    task.await??;
+    Ok(())
+}
+```
+
+### Tracing
+
+```toml
+[dependencies]
+resumo = { version = "0.1.2", features = ["tracing"] }
+tracing-subscriber = "0.3"
+```
+
+```rust
+use resumo::{download, DownloadOptions, ProgressWriter};
+
+#[tokio::main]
+async fn main() -> Result<(), resumo::Error> {
+    tracing_subscriber::fmt()
+        .with_writer(ProgressWriter::new)
+        .with_target(false)
+        .init();
+
+    let options = DownloadOptions::tracing();
+    download("https://example.com/archive.zip", "archive.zip", options).await?;
+    Ok(())
+}
+```
+
+Events use the `download_progress` target at `INFO`. The one-line redraw needs `ProgressWriter` on a blocking writer.
+
+### Options
+
+```rust
+use std::time::Duration;
+
+use resumo::{download, DownloadOptions};
+
+#[tokio::main]
+async fn main() -> Result<(), resumo::Error> {
+    let options = DownloadOptions {
+        concurrency: 4,
+        retries: 6,
+        stall_timeout: Duration::from_secs(45),
+        sync_interval: Some(64 * 1024 * 1024),
+        ..DownloadOptions::default()
+    };
+
+    download("https://example.com/archive.zip", "archive.zip", options).await?;
+    Ok(())
+}
+```
+
+### Several files
 
 ```rust
 use resumo::Downloader;
@@ -58,227 +173,133 @@ use resumo::Downloader;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let downloader = Downloader::new()?;
+    let mut tasks = tokio::task::JoinSet::new();
 
-    let report = downloader
-        .download(
-            "https://example.com/archive.zip",
-            "archive.zip",
-        )
-        .await?;
-
-    println!(
-        "Downloaded {} bytes ({} resumed, {} connections)",
-        report.bytes,
-        report.resumed_bytes,
-        report.connections,
-    );
-
-    Ok(())
-}
-```
-
-That's all you need. By default, downloads are silent and use the built-in retry, resume, and concurrency settings.
-
-For a one-off transfer, you can also use the convenience function:
-
-```rust
-use resumo::{download, DownloadOptions};
-
-let report = download(
-    "https://example.com/archive.zip",
-    "archive.zip",
-    DownloadOptions::default(),
-)
-.await?;
-```
-
-## Progress reporting
-
-Progress is disabled by default. Choose the reporting style that fits your application.
-
-### Tracing progress bar
-
-Install `resumo`'s formatter once at application startup, then opt individual downloads into progress reporting:
-
-```rust
-use resumo::{DownloadOptions, Downloader};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    resumo::init_tracing()?;
-
-    let downloader = Downloader::new()?;
-    downloader
-        .download_with(
-            "https://example.com/archive.zip",
-            "archive.zip",
-            DownloadOptions::tracing(),
-        )
-        .await?;
-
-    Ok(())
-}
-```
-
-In an interactive terminal, the progress bar updates on a single line and is rendered through `tracing`. Normal log events continue to use the same formatter.
-
-> `init_tracing()` installs a global tracing subscriber. Call it only once, and do not call it when your application has already installed another global subscriber. For an existing tracing setup, use the public `ProgressFormat` with your own subscriber:
-
-```rust
-tracing_subscriber::fmt()
-    .event_format(resumo::ProgressFormat::new())
-    .with_writer(std::io::stderr)
-    .init();
-```
-
-### Structured progress channel
-
-Build your own terminal UI, desktop interface, web dashboard, or progress aggregator with `progress_channel`:
-
-```rust
-use resumo::{progress_channel, DownloadOptions, Downloader};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (tx, mut rx) = progress_channel(32);
-    let downloader = Downloader::new()?;
-
-    let task = tokio::spawn(async move {
-        downloader
-            .download_with(
-                "https://example.com/archive.zip",
-                "archive.zip",
-                DownloadOptions::channel(tx),
-            )
-            .await
-    });
-
-    while let Some(update) = rx.recv().await {
-        let progress = update
-            .fraction()
-            .map(|fraction| format!("{:.1}%", fraction * 100.0))
-            .unwrap_or_else(|| format!("{}/s", update.bytes_per_sec));
-
-        println!("{}: {} ({:?})", update.name, progress, update.phase);
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        let downloader = downloader.clone();
+        tasks.spawn(async move {
+            let url = format!("https://example.com/{name}");
+            downloader.download(&url, name).await
+        });
     }
 
-    let report = task.await??;
-    println!("Finished: {} bytes", report.bytes);
-
+    while let Some(result) = tasks.join_next().await {
+        println!("{} bytes", result??.bytes);
+    }
     Ok(())
 }
 ```
 
-`ProgressUpdate` provides:
+### Error handling
 
-| Field | Description |
+```rust
+use resumo::Downloader;
+
+#[tokio::main]
+async fn main() -> Result<(), resumo::Error> {
+    let downloader = Downloader::new()?;
+
+    match downloader
+        .download("https://example.com/archive.zip", "archive.zip")
+        .await
+    {
+        Ok(report) => println!("{} bytes", report.bytes),
+        Err(error) if error.is_retryable() => eprintln!("run again to resume: {error}"),
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+```
+
+### Custom client
+
+Add `reqwest` to your dependencies and leave response compression off.
+
+```rust
+use resumo::Downloader;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::builder()
+        .user_agent("my-app/1.0")
+        .build()?;
+    let downloader = Downloader::with_client(client);
+    Ok(())
+}
+```
+
+## Public API
+
+### Functions
+
+| Item | Description |
 | --- | --- |
-| `name` | Destination file name. |
-| `downloaded` | Total bytes committed, including bytes resumed from an earlier attempt. |
-| `total` | Remote file size, when known. |
-| `session_bytes` | Bytes downloaded during the current attempt. |
-| `bytes_per_sec` | Average transfer speed for the current attempt. |
-| `elapsed` | Time elapsed during the current attempt. |
-| `eta` | Estimated remaining time, when it can be calculated. |
-| `phase` | `Downloading`, `Completed`, `Interrupted`, or `Failed`. |
+| `download(url, destination, options)` | One download with a fresh client |
+| `progress_channel(capacity)` | Bounded sender and receiver for updates |
+| `print_status(&update)` | Draws one update on a single stderr line |
 
-Call `update.fraction()` to get the completion ratio when the total size is known.
+### `Downloader`
 
-The channel is bounded and non-blocking for the download workers: intermediate samples may be dropped when the receiver falls behind, while a terminal update gets a brief delivery window.
+| Method | Description |
+| --- | --- |
+| `new()` | Client tuned for bulk transfer |
+| `with_client(client)` | Uses your `reqwest::Client` |
+| `client()` | Borrows the client |
+| `download(url, destination)` | Downloads with default options |
+| `download_with(url, destination, options)` | Downloads with your options |
 
-## Configuration
+### `DownloadOptions`
 
-`DownloadOptions` controls each transfer. Start with the defaults and override only what you need:
-
-```rust
-use std::time::Duration;
-use resumo::{DownloadOptions, Downloader};
-
-let downloader = Downloader::new()?;
-
-let options = DownloadOptions {
-    concurrency: 4,
-    parallel_threshold: 16 * 1024 * 1024,
-    retries: 6,
-    stall_timeout: Duration::from_secs(45),
-    sync_interval: Some(64 * 1024 * 1024),
-    ..DownloadOptions::default()
-};
-
-downloader
-    .download_with(
-        "https://example.com/archive.zip",
-        "archive.zip",
-        options,
-    )
-    .await?;
-```
-
-### Options reference
-
-| Option | Default | Description |
+| Field | Default | Description |
 | --- | --- | --- |
-| `progress` | `Progress::Off` | Progress destination: off, tracing, or a channel. |
-| `concurrency` | `0` | `0` selects automatically; a positive value sets the requested number of connections (clamped to 1–32). |
-| `parallel_threshold` | `8 MiB` | Minimum object size for parallel range requests. |
-| `retries` | `4` | Extra attempts after a stall, disconnect, or temporary server error without forward progress. Set to `0` to try only once. |
-| `stall_timeout` | `30 seconds` | Maximum time without receiving response headers or a body chunk. |
-| `progress_interval` | `100 ms` | Minimum interval between progress samples. |
-| `sync_interval` | `None` | Sync after this many newly written bytes. `None` syncs once at completion. When set, the resume state records only synced bytes. |
+| `progress` | `Progress::Off` | Where updates go |
+| `concurrency` | `0` | `0` picks 1–8, otherwise clamped to 1–32 |
+| `parallel_threshold` | 8 MiB | Smallest size for parallel ranges |
+| `retries` | `4` | Extra attempts without forward progress |
+| `stall_timeout` | 30 s | Longest wait for headers or body data |
+| `progress_interval` | 100 ms | Time between updates, at least 50 ms |
+| `sync_interval` | `None` | Sync every N bytes, `None` syncs at the end |
 
-Parallel downloads require a known content length and a server that advertises `Accept-Ranges: bytes` and sends a strong `ETag` or a `Last-Modified` header. With automatic concurrency, the downloader chooses up to eight connections based on the object size. If any of these is missing, it falls back to a single connection.
+| Method | Description |
+| --- | --- |
+| `default()` | Silent download |
+| `status(function)` | Updates go to your function, which should return quickly |
+| `channel(sender)` | Updates go to a channel, slow receivers miss samples |
+| `tracing()` | Updates become `tracing` events (feature `tracing`) |
+| `with_status(function)` | Sets a status function |
+| `with_progress(progress)` | Sets the `Progress` |
+| `with_concurrency(count)` | Sets `concurrency` |
+| `with_parallel_threshold(bytes)` | Sets `parallel_threshold` |
 
-### Reusing a custom HTTP client
+### Types
 
-`Downloader::with_client` lets you provide a configured `reqwest::Client` when you need custom TLS, proxy, or protocol settings. Add `reqwest` as a direct dependency in your application, then:
-
-```rust
-let client = reqwest::Client::builder().build()?;
-let downloader = Downloader::with_client(client);
-```
-
-When supplying your own client, keep response compression disabled or send `Accept-Encoding: identity`; compressed response bodies are not compatible with byte-range offsets.
+| Type | Contents |
+| --- | --- |
+| `DownloadReport` | `bytes`, `resumed_bytes`, `connections` |
+| `Progress` | `Off`, `Status`, `Channel`, `Tracing` |
+| `ProgressUpdate` | `name`, `downloaded`, `total`, `session_bytes`, `bytes_per_sec`, `elapsed`, `eta`, `phase`, `fraction()` |
+| `Phase` | `Downloading`, `Completed`, `Interrupted`, `Failed`, `is_terminal()` |
+| `ProgressWriter` | Writer for your subscriber (feature `tracing`) |
+| `Error` | `Io`, `Http`, `Status`, `Incomplete`, `Empty`, `RemoteChanged`, `RangesIgnored`, `Stalled`, `Cancelled`, `Worker`, `Invalid`, `is_retryable()` |
 
 ## How resuming works
 
-A transfer writes to two sidecar files next to the destination:
-
 ```text
-archive.zip.part        # Partial file data
-archive.zip.state.json  # Resume metadata
+archive.zip.part        partial data
+archive.zip.state.json  resume state
 ```
 
-The state file tracks the source URL, available validators, and completed byte ranges. When the same download is started again, `resumo` checks the saved state and continues from the recorded offsets when it can safely validate the partial data.
-
-After a successful transfer, the partial file is renamed to the destination and the state file is removed. If the remote resource has changed, stale partial data is discarded rather than being appended to a different version.
-
-A non-empty destination file is treated as already downloaded and is left untouched.
-
-## Error handling
-
-All public operations return `Result<_, resumo::Error>`. The error type distinguishes HTTP, filesystem, incomplete-body, stalled-transfer, and other failures.
-
-Use `Error::is_retryable()` when you need to decide whether another call may resume the same partial transfer:
-
-```rust
-match downloader.download(url, path).await {
-    Ok(report) => println!("Downloaded {} bytes", report.bytes),
-    Err(error) if error.is_retryable() => {
-        eprintln!("Transfer interrupted; partial data is available for a later retry: {error}");
-    }
-    Err(error) => return Err(error.into()),
-}
-```
+- Both files are removed or renamed after success.
+- A changed remote file discards the partial data.
+- A non-empty destination file is left untouched.
+- Parallel ranges need a known size, `Accept-Ranges: bytes` and a strong `ETag` or `Last-Modified`.
 
 ## Development
 
 ```bash
-git clone https://github.com/p1mo/resumo.git
-cd resumo
-
-cargo check
 cargo test
-cargo fmt -- --check
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --check
 ```
 
 ## License

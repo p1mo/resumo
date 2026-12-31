@@ -137,6 +137,7 @@ pub(crate) async fn download(
         let partial = partial.clone();
         let state_path = state_path.clone();
         blocking(move || clear_partial(&partial, &state_path)).await??;
+        #[cfg(feature = "tracing")]
         tracing::debug!(
             path = %destination.display(),
             "file already exists, skipping download"
@@ -559,11 +560,13 @@ async fn remember(transfer: &Transfer, error: Error) -> Error {
     ) {
         return error;
     }
-    if let Err(sync_error) = sync_segments(transfer).await {
-        tracing::debug!(error = %sync_error, "could not sync the partial file");
+    if let Err(_sync_error) = sync_segments(transfer).await {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(error = %_sync_error, "could not sync the partial file");
     }
-    if let Err(persist_error) = persist(transfer, false).await {
-        tracing::debug!(error = %persist_error, "could not persist resume state");
+    if let Err(_persist_error) = persist(transfer, false).await {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(error = %_persist_error, "could not persist resume state");
     }
     error
 }
