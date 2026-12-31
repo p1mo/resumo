@@ -26,7 +26,7 @@ The API is intentionally small. Create a [`Downloader`](https://docs.rs/resumo/l
 ## Features
 
 - **Resumable downloads** — interrupted transfers keep their partial data and state so the next call can continue instead of starting over.
-- **Parallel range requests** — large files can be split across multiple HTTP/1 connections when the server advertises byte-range support.
+- **Parallel range requests** — large files can be split across multiple HTTP/1 connections when the server advertises byte-range support and a resource validator.
 - **Automatic concurrency** — choose a connection count yourself or let `resumo` scale it according to the remote file size.
 - **Retry-aware transfers** — recover from stalls and transient connection failures, continuing from the last committed offset.
 - **Validator-aware state** — use remote resource validators to avoid combining bytes from different versions of a file.
@@ -46,7 +46,7 @@ resumo = "0.1.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-`resumo` requires **Rust 1.82** or newer.
+`resumo` requires **Rust 1.85** or newer.
 
 ## Quick start
 
@@ -122,7 +122,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 In an interactive terminal, the progress bar updates on a single line and is rendered through `tracing`. Normal log events continue to use the same formatter.
 
-> `init_tracing()` installs a global tracing subscriber. Call it only once, and do not call it when your application has already installed another global subscriber. For an existing tracing setup, use the public `ProgressFormat` with your own subscriber.
+> `init_tracing()` installs a global tracing subscriber. Call it only once, and do not call it when your application has already installed another global subscriber. For an existing tracing setup, use the public `ProgressFormat` with your own subscriber:
+
+```rust
+tracing_subscriber::fmt()
+    .event_format(resumo::ProgressFormat::new())
+    .with_writer(std::io::stderr)
+    .init();
+```
 
 ### Structured progress channel
 
@@ -214,12 +221,12 @@ downloader
 | `progress` | `Progress::Off` | Progress destination: off, tracing, or a channel. |
 | `concurrency` | `0` | `0` selects automatically; a positive value sets the requested number of connections (clamped to 1–32). |
 | `parallel_threshold` | `8 MiB` | Minimum object size for parallel range requests. |
-| `retries` | `4` | Extra attempts after a stall or disconnect without forward progress. Set to `0` to try only once. |
-| `stall_timeout` | `30 seconds` | Maximum time without receiving a body chunk. |
+| `retries` | `4` | Extra attempts after a stall, disconnect, or temporary server error without forward progress. Set to `0` to try only once. |
+| `stall_timeout` | `30 seconds` | Maximum time without receiving response headers or a body chunk. |
 | `progress_interval` | `100 ms` | Minimum interval between progress samples. |
-| `sync_interval` | `None` | Sync after this many newly written bytes. `None` syncs once at completion. |
+| `sync_interval` | `None` | Sync after this many newly written bytes. `None` syncs once at completion. When set, the resume state records only synced bytes. |
 
-Parallel downloads require a known content length and a server that advertises `Accept-Ranges: bytes`. With automatic concurrency, the downloader chooses up to eight connections based on the object size. If range requests are unavailable, it falls back to a single connection.
+Parallel downloads require a known content length and a server that advertises `Accept-Ranges: bytes` and sends a strong `ETag` or a `Last-Modified` header. With automatic concurrency, the downloader chooses up to eight connections based on the object size. If any of these is missing, it falls back to a single connection.
 
 ### Reusing a custom HTTP client
 

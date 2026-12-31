@@ -1,0 +1,78 @@
+name: Lint and test resumo
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    name: Check code formatting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust with rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+
+      - name: Check formatting with rustfmt
+        run: cargo +stable fmt --check
+
+  test:
+    name: Lint and test on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Show Rust version and target
+        run: rustc +stable --version --verbose
+
+      - name: Lint with clippy, warnings are errors
+        run: cargo +stable clippy --all-targets --all-features -- -D warnings
+
+      - name: Build library, tests and examples
+        run: cargo +stable build --all-targets --all-features
+
+      - name: Run unit and download tests
+        run: cargo +stable test --all-features --lib --tests
+
+      - name: Run documentation examples
+        run: cargo +stable test --all-features --doc
+
+  minimum-rust:
+    name: Build with minimum supported Rust 1.85
+    runs-on: ubuntu-latest
+    env:
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.85
+        run: rustup toolchain install 1.85 --profile minimal
+
+      - name: Select dependencies that support Rust 1.85
+        run: cargo +1.85 generate-lockfile
+
+      - name: Build the library
+        run: cargo +1.85 build --all-features
