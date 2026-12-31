@@ -99,8 +99,6 @@ pub(crate) fn write_state(path: &Path, state: &DownloadState) -> Result<(), Erro
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        #[cfg(windows)]
-        remove_if_exists(path)?;
         std::fs::rename(&temp_path, path)?;
         Ok(())
     })();
@@ -280,15 +278,23 @@ pub(crate) fn finalize_download(
         return Ok(());
     }
 
-    #[cfg(windows)]
-    if destination.exists() {
-        std::fs::remove_file(destination)?;
-    }
-
     std::fs::rename(partial, destination)?;
+    sync_parent(destination);
     remove_if_exists(state)?;
     Ok(())
 }
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+}
+
+#[cfg(not(unix))]
+fn sync_parent(_path: &Path) {}
 
 pub(crate) fn file_is_present(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)

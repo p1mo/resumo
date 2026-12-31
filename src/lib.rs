@@ -52,6 +52,7 @@ use reqwest::Client;
 
 /// Bytes written by one [`Downloader::download`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DownloadReport {
     /// Size of the destination file after a successful call.
     pub bytes: u64,
@@ -180,6 +181,10 @@ impl Downloader {
                 env!("CARGO_PKG_VERSION")
             ))
             .tcp_nodelay(true)
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(32)
             .connect_timeout(Duration::from_secs(10))

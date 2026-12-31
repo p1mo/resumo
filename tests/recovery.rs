@@ -407,3 +407,63 @@ async fn one_downloader_serves_many_tasks() {
         result.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ignored_ranges_fall_back_to_one_connection() {
+    for round in 0..5 {
+        let server = Server::start(|_, _| vec![Step::Send(respond(None, ETAG))]).await;
+        let path = destination(&format!("ignored-{round}"));
+        let report = Downloader::new()
+            .unwrap()
+            .download_with(&server.url, &path, options(4, 0))
+            .await
+            .unwrap();
+        assert_eq!(report.connections, 1);
+        assert_body(&path);
+    }
+}
+
+#[tokio::test]
+async fn busy_destination_is_rejected_and_released() {
+    let server = Server::start(|_, _| vec![Step::Hang]).await;
+    let path = destination("busy");
+    let downloader = Downloader::new().unwrap();
+    let first = tokio::spawn({
+        let downloader = downloader.clone();
+        let url = server.url.clone();
+        let path = path.clone();
+        async move { downloader.download_with(&url, &path, options(1, 0)).await }
+    });
+    while server.requests() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut short = options(1, 0);
+    short.stall_timeout = Duration::from_millis(200);
+    let error = downloader
+        .download_with(&server.url, &path, short.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::DestinationBusy));
+
+    first.abort();
+    let _ = first.await;
+    let error = downloader
+        .download_with(&server.url, &path, short)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Stalled(_)));
+}
+
+#[tokio::test]
+async fn directory_destination_fails_before_any_request() {
+    let server = Server::start(|_, range| vec![Step::Send(respond(range, ETAG))]).await;
+    let path = destination("directory");
+    std::fs::create_dir_all(&path).unwrap();
+    let error = Downloader::new()
+        .unwrap()
+        .download(&server.url, &path)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+    assert_eq!(server.requests(), 0);
+}

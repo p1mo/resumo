@@ -21,7 +21,7 @@ Resume interrupted transfers. Split large files across parallel connections. Kee
 
 - ⏯️ Resume interrupted downloads
 - ⚡ Parallel range requests with automatic connection count
-- 🪶 Body chunks written to disk without extra copies
+- 🪶 Body chunks written to disk without extra copies on Linux and macOS
 - 🧵 Cloneable `Downloader` for concurrent tasks
 - 🔁 Retries for stalls, disconnects and temporary server errors
 - 🛡️ `ETag` / `Last-Modified` checks against changed remote files
@@ -35,7 +35,7 @@ Resume interrupted transfers. Split large files across parallel connections. Kee
 
 ```toml
 [dependencies]
-resumo = "0.1.2"
+resumo = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -123,7 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```toml
 [dependencies]
-resumo = { version = "0.1.2", features = ["tracing"] }
+resumo = { version = "0.2", features = ["tracing"] }
 tracing-subscriber = "0.3"
 ```
 
@@ -281,7 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `ProgressUpdate` | `name`, `downloaded`, `total`, `session_bytes`, `bytes_per_sec`, `elapsed`, `eta`, `phase`, `fraction()` |
 | `Phase` | `Downloading`, `Completed`, `Interrupted`, `Failed`, `is_terminal()` |
 | `ProgressWriter` | Writer for your subscriber (feature `tracing`) |
-| `Error` | `Io`, `Http`, `Status`, `Incomplete`, `Empty`, `RemoteChanged`, `RangesIgnored`, `Stalled`, `Cancelled`, `Worker`, `Invalid`, `is_retryable()` |
+| `Error` | `Io`, `Http`, `Status`, `Incomplete`, `Empty`, `RemoteChanged`, `RangesIgnored`, `Stalled`, `Cancelled`, `Worker`, `DestinationBusy`, `Invalid`, `is_retryable()` |
 
 ## How resuming works
 
@@ -293,7 +293,14 @@ archive.zip.state.json  resume state
 - Both files are removed or renamed after success.
 - A changed remote file discards the partial data.
 - A non-empty destination file is left untouched.
+- A second download to the same destination fails with `Error::DestinationBusy`. This does not cover other processes.
+- Servers that ignore range requests are downloaded with one connection.
+- The state file stores the URL as given, including any query tokens.
 - Parallel ranges need a known size, `Accept-Ranges: bytes` and a strong `ETag` or `Last-Modified`.
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Development
 
