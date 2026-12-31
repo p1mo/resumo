@@ -70,10 +70,11 @@ pub struct DownloadOptions {
     pub concurrency: usize,
     /// Skip parallel ranges below this size unless the server cannot resume.
     pub parallel_threshold: u64,
-    /// Extra attempts after a stall or disconnect with no forward progress.
+    /// Extra attempts after a stall, disconnect, or temporary server error
+    /// with no forward progress.
     /// `0` tries once.
     pub retries: u32,
-    /// Maximum quiet time between body chunks.
+    /// Maximum quiet time while waiting for response headers or a body chunk.
     pub stall_timeout: Duration,
     /// Minimum time between progress samples.
     pub progress_interval: Duration,
@@ -82,6 +83,7 @@ pub struct DownloadOptions {
     /// `None` syncs once, at the end. That is process-crash safe (bytes sit in
     /// the kernel page cache) and much faster than syncing every megabyte.
     /// Set this only when you also need to survive power loss mid-download.
+    /// The resume state then records only bytes that are already synced.
     pub sync_interval: Option<u64>,
 }
 

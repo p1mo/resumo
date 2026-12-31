@@ -128,7 +128,12 @@ pub(crate) fn decide_resume(
 
     let partial_len = file_size(partial);
     if state.completed {
-        return if partial_len.is_some_and(|len| len > 0) || state.total_size == Some(0) {
+        let intact = partial_len.is_some_and(|len| {
+            len > 0
+                && state.total_size.is_none_or(|total| len == total)
+                && state.segments.iter().all(|segment| segment.cursor <= len)
+        });
+        return if intact || state.total_size == Some(0) {
             Resume::Finalize
         } else {
             let _ = clear_partial(partial, state_path);
@@ -146,7 +151,11 @@ pub(crate) fn decide_resume(
     }
 
     if resume_validator(state.etag.as_deref(), state.last_modified.as_deref()).is_none()
-        || state.total_size.is_some_and(|total| partial_len > total)
+        || state.total_size.is_some_and(|total| partial_len != total)
+        || state
+            .segments
+            .iter()
+            .any(|segment| segment.cursor > partial_len)
     {
         let _ = clear_partial(partial, state_path);
         return Resume::Fresh;

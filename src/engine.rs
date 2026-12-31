@@ -4,15 +4,16 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use tokio::sync::Mutex;
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::error::Error;
 use crate::http::{
@@ -33,6 +34,7 @@ struct LiveSegment {
     start: u64,
     end: Option<u64>,
     cursor: AtomicU64,
+    synced: AtomicU64,
 }
 
 impl LiveSegment {
@@ -41,6 +43,7 @@ impl LiveSegment {
             start: plan.start,
             end: plan.end,
             cursor: AtomicU64::new(plan.cursor),
+            synced: AtomicU64::new(plan.cursor),
         }
     }
 
@@ -52,8 +55,49 @@ impl LiveSegment {
         }
     }
 
+    fn synced_plan(&self) -> SegmentPlan {
+        SegmentPlan {
+            cursor: self.synced.load(Ordering::Relaxed),
+            ..self.plan()
+        }
+    }
+
     fn is_complete(&self) -> bool {
         self.plan().is_complete()
+    }
+}
+
+enum Attempt {
+    Finished,
+    Partial,
+}
+
+struct RetryBudget {
+    limit: u32,
+    without_progress: u32,
+    failures: u32,
+}
+
+impl RetryBudget {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            without_progress: 0,
+            failures: 0,
+        }
+    }
+
+    fn next_delay(&mut self, progressed: bool) -> Option<Duration> {
+        self.failures += 1;
+        self.without_progress = if progressed {
+            0
+        } else {
+            self.without_progress + 1
+        };
+        if self.without_progress > self.limit || self.failures > self.limit.saturating_mul(8) {
+            return None;
+        }
+        Some(Duration::from_millis(200 << self.failures.min(5)))
     }
 }
 
@@ -75,7 +119,7 @@ struct Transfer {
     persist_gate: Mutex<Instant>,
     name: String,
     started: Instant,
-    resumed_bytes: u64,
+    resumed_bytes: AtomicU64,
     connections: usize,
 }
 
@@ -199,16 +243,7 @@ async fn fresh(
     state_path: &Path,
     options: &DownloadOptions,
 ) -> Result<DownloadReport, Error> {
-    let response = client
-        .get(url)
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await?;
-    let status = response.status();
-    if status != StatusCode::OK {
-        return Err(Error::Status(status));
-    }
-
+    let response = request_object(client, url, options).await?;
     let headers = response.headers().clone();
     let total = response.content_length();
     let etag = strong_etag(&headers);
@@ -216,6 +251,7 @@ async fn fresh(
     let ranges = accepts_byte_ranges(&headers);
     let concurrency = choose_concurrency(total, options.concurrency);
     let parallel = ranges
+        && resume_validator(etag.as_deref(), modified.as_deref()).is_some()
         && concurrency > 1
         && total.is_some_and(|bytes| bytes >= options.parallel_threshold && bytes > 0);
 
@@ -282,8 +318,38 @@ async fn fresh(
     .await?;
     let transfer = Arc::new(transfer);
     let segment = Arc::clone(&transfer.segments[0]);
-    let body = stream_response(Arc::clone(&transfer), segment, response, total);
+    let body = download_segment(Arc::clone(&transfer), segment, Some(response));
     drive_with(transfer, destination, body).await
+}
+
+async fn request_object(
+    client: &Client,
+    url: &str,
+    options: &DownloadOptions,
+) -> Result<Response, Error> {
+    let mut retries = RetryBudget::new(options.retries);
+    loop {
+        let request = client.get(url).header(ACCEPT_ENCODING, "identity");
+        let error = match send(request, options.stall_timeout).await {
+            Ok(response) if response.status() == StatusCode::OK => return Ok(response),
+            Ok(response) => Error::Status(response.status()),
+            Err(error) => error,
+        };
+        if !error.is_retryable() {
+            return Err(error);
+        }
+        let Some(backoff) = retries.next_delay(false) else {
+            return Err(error);
+        };
+        tokio::time::sleep(backoff).await;
+    }
+}
+
+async fn send(request: RequestBuilder, stall_timeout: Duration) -> Result<Response, Error> {
+    match tokio::time::timeout(stall_timeout, request.send()).await {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(Error::Stalled(stall_timeout)),
+    }
 }
 
 async fn empty_file(
@@ -365,10 +431,10 @@ async fn open_transfer(
         segments: live,
         cancel: CancellationToken::new(),
         options: options.clone(),
-        persist_gate: Mutex::new(Instant::now() - Duration::from_secs(60)),
+        persist_gate: Mutex::new(Instant::now()),
         name: file_label(partial),
         started: Instant::now(),
-        resumed_bytes,
+        resumed_bytes: AtomicU64::new(resumed_bytes),
         connections,
     };
     persist(&transfer, false).await?;
@@ -412,10 +478,8 @@ async fn drive_with(
     destination: &Path,
     work: impl Future<Output = Result<(), Error>>,
 ) -> Result<DownloadReport, Error> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = spawn_ticker(&transfer, &stop);
+    let ticker = spawn_ticker(&transfer);
     let result = work.await;
-    stop.store(true, Ordering::Relaxed);
     if let Some(ticker) = ticker {
         ticker.abort();
         let _ = ticker.await;
@@ -434,29 +498,22 @@ async fn drive_with(
     report
 }
 
-fn spawn_ticker(
-    transfer: &Arc<Transfer>,
-    stop: &Arc<AtomicBool>,
-) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_ticker(transfer: &Arc<Transfer>) -> Option<AbortOnDropHandle<()>> {
     if matches!(transfer.options.progress, Progress::Off) {
         return None;
     }
     let transfer = Arc::clone(transfer);
-    let stop = Arc::clone(stop);
-    Some(tokio::spawn(async move {
+    Some(AbortOnDropHandle::new(tokio::spawn(async move {
         emit_phase(&transfer, Phase::Downloading).await;
         let interval = transfer
             .options
             .progress_interval
             .max(Duration::from_millis(50));
-        while !stop.load(Ordering::Relaxed) {
+        loop {
             tokio::time::sleep(interval).await;
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
             emit_phase(&transfer, Phase::Downloading).await;
         }
-    }))
+    })))
 }
 
 async fn complete(transfer: Arc<Transfer>, destination: &Path) -> Result<DownloadReport, Error> {
@@ -484,7 +541,7 @@ async fn complete(transfer: Arc<Transfer>, destination: &Path) -> Result<Downloa
     let state_path = transfer.state_path.clone();
     let destination = destination.to_path_buf();
     let bytes = transfer.downloaded.load(Ordering::Relaxed);
-    let resumed_bytes = transfer.resumed_bytes;
+    let resumed_bytes = transfer.resumed_bytes.load(Ordering::Relaxed);
     let connections = transfer.connections;
     drop(transfer);
     blocking(move || finalize_download(&partial, &state_path, &destination)).await??;
@@ -502,6 +559,9 @@ async fn remember(transfer: &Transfer, error: Error) -> Error {
     ) {
         return error;
     }
+    if let Err(sync_error) = sync_segments(transfer).await {
+        tracing::debug!(error = %sync_error, "could not sync the partial file");
+    }
     if let Err(persist_error) = persist(transfer, false).await {
         tracing::debug!(error = %persist_error, "could not persist resume state");
     }
@@ -516,7 +576,7 @@ async fn run_segments(transfer: Arc<Transfer>) -> Result<(), Error> {
         }
         let transfer = Arc::clone(&transfer);
         let segment = Arc::clone(segment);
-        tasks.spawn(async move { download_segment(transfer, segment).await });
+        tasks.spawn(download_segment(transfer, segment, None));
     }
     if tasks.is_empty() {
         return Ok(());
@@ -544,9 +604,13 @@ async fn run_segments(transfer: Arc<Transfer>) -> Result<(), Error> {
     first_error.map_or(Ok(()), Err)
 }
 
-async fn download_segment(transfer: Arc<Transfer>, segment: Arc<LiveSegment>) -> Result<(), Error> {
-    let mut no_progress = 0_u32;
-    let mut failures = 0_u32;
+async fn download_segment(
+    transfer: Arc<Transfer>,
+    segment: Arc<LiveSegment>,
+    mut opened: Option<Response>,
+) -> Result<(), Error> {
+    let mut retries = RetryBudget::new(transfer.options.retries);
+    let mut furthest = segment.cursor.load(Ordering::Relaxed);
     loop {
         if transfer.cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -555,37 +619,35 @@ async fn download_segment(transfer: Arc<Transfer>, segment: Arc<LiveSegment>) ->
             return Ok(());
         }
 
-        let before = segment.cursor.load(Ordering::Relaxed);
-        match download_segment_once(&transfer, &segment).await {
-            Ok(()) if segment.end.is_none() || segment.is_complete() => return Ok(()),
-            Ok(()) => {}
-            Err(error @ (Error::Cancelled | Error::RemoteChanged | Error::RangesIgnored)) => {
-                return Err(error);
-            }
-            Err(error)
-                if error.is_retryable()
-                    && transfer.options.retries > 0
-                    && failures < transfer.options.retries.saturating_mul(8) =>
-            {
-                let after = segment.cursor.load(Ordering::Relaxed);
-                if after > before {
-                    no_progress = 0;
-                } else {
-                    no_progress += 1;
-                    if no_progress >= transfer.options.retries {
-                        return Err(error);
-                    }
-                }
-                failures += 1;
-                let shift = failures.min(5);
-                let backoff = Duration::from_millis(200_u64.saturating_mul(1_u64 << shift));
-                tokio::select! {
-                    biased;
-                    _ = transfer.cancel.cancelled() => return Err(Error::Cancelled),
-                    () = tokio::time::sleep(backoff) => {}
-                }
-            }
-            Err(error) => return Err(error),
+        let attempt = match opened.take() {
+            Some(response) => stream_response(
+                Arc::clone(&transfer),
+                Arc::clone(&segment),
+                response,
+                transfer.total,
+            )
+            .await
+            .map(|()| Attempt::Finished),
+            None => download_segment_once(&transfer, &segment).await,
+        };
+        let error = match attempt {
+            Ok(Attempt::Finished) => return Ok(()),
+            Ok(Attempt::Partial) => continue,
+            Err(error) => error,
+        };
+        if !error.is_retryable() {
+            return Err(error);
+        }
+
+        let cursor = segment.cursor.load(Ordering::Relaxed);
+        let Some(backoff) = retries.next_delay(cursor > furthest) else {
+            return Err(error);
+        };
+        furthest = furthest.max(cursor);
+        tokio::select! {
+            biased;
+            _ = transfer.cancel.cancelled() => return Err(Error::Cancelled),
+            () = tokio::time::sleep(backoff) => {}
         }
     }
 }
@@ -593,7 +655,12 @@ async fn download_segment(transfer: Arc<Transfer>, segment: Arc<LiveSegment>) ->
 async fn download_segment_once(
     transfer: &Arc<Transfer>,
     segment: &Arc<LiveSegment>,
-) -> Result<(), Error> {
+) -> Result<Attempt, Error> {
+    let validator = resume_validator(transfer.etag.as_deref(), transfer.last_modified.as_deref());
+    if validator.is_none() && segment.cursor.load(Ordering::Relaxed) > segment.start {
+        restart(transfer, segment).await?;
+    }
+
     let cursor = segment.cursor.load(Ordering::Relaxed);
     let covers_all = cursor == 0
         && segment.start == 0
@@ -610,40 +677,53 @@ async fn download_segment_once(
         .header(ACCEPT_ENCODING, "identity");
     if !covers_all {
         request = request.header(RANGE, range_header(cursor, segment.end));
-        if let Some(validator) =
-            resume_validator(transfer.etag.as_deref(), transfer.last_modified.as_deref())
-        {
+        if let Some(validator) = validator {
             request = request.header(IF_RANGE, validator);
         }
     }
 
-    let response = request.send().await?;
+    let response = tokio::select! {
+        biased;
+        _ = transfer.cancel.cancelled() => return Err(Error::Cancelled),
+        result = send(request, transfer.options.stall_timeout) => result?,
+    };
     let status = response.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        return handle_unsatisfied(transfer, segment, &response);
+        return handle_unsatisfied(transfer, segment, &response).map(|()| Attempt::Finished);
     }
     if status == StatusCode::OK {
-        if covers_all {
-            let expected = response.content_length().or(transfer.total);
-            if transfer
-                .total
-                .zip(response.content_length())
-                .is_some_and(|(total, length)| total != length)
-            {
-                return Err(Error::Invalid("content-length does not match object size"));
+        if transfer
+            .total
+            .zip(response.content_length())
+            .is_some_and(|(total, length)| total != length)
+        {
+            return Err(Error::RemoteChanged);
+        }
+        if !covers_all {
+            if transfer.segments.len() > 1 {
+                return Err(if cursor == 0 {
+                    Error::RangesIgnored
+                } else {
+                    Error::RemoteChanged
+                });
             }
-            return stream_response(
-                Arc::clone(transfer),
-                Arc::clone(segment),
-                response,
-                expected,
-            )
-            .await;
+            let headers = response.headers();
+            if strong_etag(headers) != transfer.etag
+                || last_modified(headers) != transfer.last_modified
+            {
+                return Err(Error::RemoteChanged);
+            }
+            restart(transfer, segment).await?;
         }
-        if cursor == 0 && segment.start == 0 {
-            return Err(Error::RangesIgnored);
-        }
-        return Err(Error::RemoteChanged);
+        let expected = response.content_length().or(transfer.total);
+        stream_response(
+            Arc::clone(transfer),
+            Arc::clone(segment),
+            response,
+            expected,
+        )
+        .await?;
+        return Ok(Attempt::Finished);
     }
     if status != StatusCode::PARTIAL_CONTENT {
         return Err(Error::Status(status));
@@ -684,7 +764,28 @@ async fn download_segment_once(
         response,
         Some(expected),
     )
-    .await
+    .await?;
+    if segment.end.is_none() && total == Some(end.saturating_add(1)) {
+        return Ok(Attempt::Finished);
+    }
+    Ok(Attempt::Partial)
+}
+
+async fn restart(transfer: &Transfer, segment: &LiveSegment) -> Result<(), Error> {
+    segment.cursor.store(segment.start, Ordering::Relaxed);
+    segment.synced.store(segment.start, Ordering::Relaxed);
+    transfer.downloaded.store(0, Ordering::Relaxed);
+    transfer.resumed_bytes.store(0, Ordering::Relaxed);
+    transfer.last_sync_mark.store(0, Ordering::Relaxed);
+    persist(transfer, false).await?;
+    let file = Arc::clone(&transfer.file);
+    let total = transfer.total;
+    blocking(move || -> io::Result<()> {
+        file.set_len(0)?;
+        file.set_len(total.unwrap_or(0))
+    })
+    .await??;
+    Ok(())
 }
 
 fn handle_unsatisfied(
@@ -708,7 +809,8 @@ fn handle_unsatisfied(
         return Ok(());
     }
     // Unknown-length body: 416 means the cursor is already at EOF.
-    if segment.end.is_none() && parse_unsatisfied_total(headers) == Some(cursor) {
+    if segment.end.is_none() && parse_unsatisfied_total(headers).is_none_or(|total| total == cursor)
+    {
         return Ok(());
     }
     Err(Error::RemoteChanged)
@@ -824,7 +926,7 @@ async fn note_progress(
     cursor: u64,
     written: u64,
 ) -> Result<(), Error> {
-    segment.cursor.store(cursor, Ordering::Relaxed);
+    segment.cursor.store(cursor, Ordering::Release);
     transfer.downloaded.fetch_add(written, Ordering::Relaxed);
     transfer.session.fetch_add(written, Ordering::Relaxed);
     maybe_sync(transfer).await?;
@@ -833,12 +935,9 @@ async fn note_progress(
 }
 
 async fn maybe_sync(transfer: &Transfer) -> Result<(), Error> {
-    let Some(interval) = transfer.options.sync_interval else {
+    let Some(interval) = sync_interval(transfer) else {
         return Ok(());
     };
-    if interval == 0 {
-        return Ok(());
-    }
     let now = transfer.downloaded.load(Ordering::Relaxed);
     let previous = transfer.last_sync_mark.load(Ordering::Relaxed);
     if now.saturating_sub(previous) < interval {
@@ -851,8 +950,30 @@ async fn maybe_sync(transfer: &Transfer) -> Result<(), Error> {
     {
         return Ok(());
     }
+    sync_segments(transfer).await
+}
+
+fn sync_interval(transfer: &Transfer) -> Option<u64> {
+    transfer
+        .options
+        .sync_interval
+        .filter(|interval| *interval > 0)
+}
+
+async fn sync_segments(transfer: &Transfer) -> Result<(), Error> {
+    if sync_interval(transfer).is_none() {
+        return Ok(());
+    }
+    let cursors: Vec<u64> = transfer
+        .segments
+        .iter()
+        .map(|segment| segment.cursor.load(Ordering::Acquire))
+        .collect();
     let file = Arc::clone(&transfer.file);
     blocking(move || file.sync_data()).await??;
+    for (segment, cursor) in transfer.segments.iter().zip(cursors) {
+        segment.synced.fetch_max(cursor, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -868,10 +989,17 @@ async fn persist_throttled(transfer: &Transfer) {
 
 async fn persist(transfer: &Transfer, completed: bool) -> Result<(), Error> {
     let mut last = transfer.persist_gate.lock().await;
+    let only_synced = !completed && sync_interval(transfer).is_some();
     let segments: Vec<SegmentPlan> = transfer
         .segments
         .iter()
-        .map(|segment| segment.plan())
+        .map(|segment| {
+            if only_synced {
+                segment.synced_plan()
+            } else {
+                segment.plan()
+            }
+        })
         .collect();
     let state = snapshot_state(
         &transfer.url,

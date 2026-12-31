@@ -257,7 +257,8 @@ impl Visit for ProgressVisitor {
 /// Tracing formatter that paints download progress on a single terminal line.
 ///
 /// Install it with [`init_tracing`], or pass it to
-/// `tracing_subscriber::fmt().event_format(...)`.
+/// `tracing_subscriber::fmt().event_format(...)` together with
+/// `with_writer(std::io::stderr)`.
 pub struct ProgressFormat {
     normal: Format<Full, Uptime>,
     started_at: Instant,
@@ -266,7 +267,8 @@ pub struct ProgressFormat {
 }
 
 impl ProgressFormat {
-    fn new() -> Self {
+    /// Formatter for a subscriber that writes to stderr.
+    pub fn new() -> Self {
         let started_at = Instant::now();
         let normal = tracing_subscriber::fmt::format()
             .with_target(false)
@@ -278,6 +280,12 @@ impl ProgressFormat {
             is_terminal: io::stderr().is_terminal(),
             progress_active: AtomicBool::new(false),
         }
+    }
+}
+
+impl Default for ProgressFormat {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

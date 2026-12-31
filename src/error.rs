@@ -38,7 +38,7 @@ pub enum Error {
     #[error("server ignored range request")]
     RangesIgnored,
 
-    /// No bytes arrived within the configured stall timeout.
+    /// No response headers or body bytes arrived within the stall timeout.
     #[error("download stalled for {0:?}")]
     Stalled(Duration),
 
