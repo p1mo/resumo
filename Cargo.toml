@@ -3,10 +3,11 @@ name = "resumo"
 description = "A fast, stateful downloader with resumable and concurrent transfers."
 keywords = [ "downloader", "async", "resume", "parallel", "stateful" ]
 categories = [ "network-programming", "asynchronous" ]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/p1mo/resumo"
 readme = "README.md"
 
 [dependencies]
