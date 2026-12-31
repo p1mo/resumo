@@ -385,3 +385,25 @@ async fn status_callback_receives_updates_until_completion() {
         .unwrap();
     assert_eq!(phases.lock().unwrap().last(), Some(&Phase::Completed));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_downloader_serves_many_tasks() {
+    let server = Server::start(|_, range| vec![Step::Send(respond(range, ETAG))]).await;
+    let downloader = Downloader::new().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..16 {
+        let downloader = downloader.clone();
+        let url = server.url.clone();
+        let path = destination(&format!("task-{index}"));
+        tasks.spawn(async move {
+            downloader
+                .download_with(&url, &path, options(4, 0))
+                .await
+                .unwrap();
+            assert_body(&path);
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}

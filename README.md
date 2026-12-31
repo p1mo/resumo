@@ -21,6 +21,8 @@ Resume interrupted transfers. Split large files across parallel connections. Kee
 
 - ⏯️ Resume interrupted downloads
 - ⚡ Parallel range requests with automatic connection count
+- 🪶 Body chunks written to disk without extra copies
+- 🧵 Cloneable `Downloader` for concurrent tasks
 - 🔁 Retries for stalls, disconnects and temporary server errors
 - 🛡️ `ETag` / `Last-Modified` checks against changed remote files
 - 📊 Progress through a callback, a channel or `tracing`
