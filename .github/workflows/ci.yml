@@ -10,6 +10,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   format:
     name: Check code formatting
@@ -22,7 +26,11 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt
 
       - name: Check formatting with rustfmt
-        run: cargo +stable fmt --check
+        run: bash .github/scripts/report.sh step "Check formatting with rustfmt" cargo +stable fmt --check
+
+      - name: Publish the job summary
+        if: ${{ always() }}
+        run: bash .github/scripts/report.sh summary "Code formatting" stable
 
   test:
     name: Lint and test on ${{ matrix.name }}
@@ -47,23 +55,37 @@ jobs:
       - name: Show Rust version and target
         run: rustc +stable --version --verbose
 
-      - name: Lint without features, warnings are errors
-        run: cargo +stable clippy --all-targets -- -D warnings
+      - name: Lint without features
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Lint without features" cargo +stable clippy --all-targets -- -D warnings
 
-      - name: Lint with all features, warnings are errors
-        run: cargo +stable clippy --all-targets --all-features -- -D warnings
+      - name: Lint with all features
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Lint with all features" cargo +stable clippy --all-targets --all-features -- -D warnings
 
       - name: Build library, tests and examples
-        run: cargo +stable build --all-targets --all-features
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Build library, tests and examples" cargo +stable build --all-targets --all-features
 
-      - name: Run tests without features
-        run: cargo +stable test --lib --tests
+      - name: Tests without features
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Tests without features" cargo +stable test --lib --tests
 
-      - name: Run tests with all features
-        run: cargo +stable test --all-features --lib --tests
+      - name: Tests with all features
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Tests with all features" cargo +stable test --all-features --lib --tests
 
-      - name: Run documentation examples
-        run: cargo +stable test --all-features --doc
+      - name: Documentation examples
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Documentation examples" cargo +stable test --all-features --doc
+
+      - name: Download speed benchmark
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Download speed benchmark" cargo +stable test --release --test speed -- --ignored --nocapture
+
+      - name: Publish the job summary
+        if: ${{ always() }}
+        run: bash .github/scripts/report.sh summary "Results on ${{ matrix.name }}" stable
 
   minimum-rust:
     name: Build with minimum supported Rust 1.85
@@ -78,7 +100,11 @@ jobs:
         run: rustup toolchain install 1.85 --profile minimal
 
       - name: Select dependencies that support Rust 1.85
-        run: cargo +1.85 generate-lockfile
+        run: bash .github/scripts/report.sh step "Select dependencies that support Rust 1.85" cargo +1.85 generate-lockfile
 
       - name: Build the library
-        run: cargo +1.85 build --all-features
+        run: bash .github/scripts/report.sh step "Build the library" cargo +1.85 build --all-features
+
+      - name: Publish the job summary
+        if: ${{ always() }}
+        run: bash .github/scripts/report.sh summary "Minimum supported Rust" 1.85
