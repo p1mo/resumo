@@ -1,4 +1,4 @@
-name: CI
+name: Lint and test resumo
 
 on:
   push:
@@ -12,22 +12,49 @@ env:
 
 jobs:
   format:
-    name: Format
+    name: Check code formatting
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component rustfmt
-      - run: cargo +stable fmt --check
+      - name: Check out the source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust with rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+
+      - name: Check formatting with rustfmt
+        run: cargo +stable fmt --check
 
   test:
-    name: Test (${{ matrix.os }})
+    name: Lint and test on ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo +stable clippy --all-targets --all-features -- -D warnings
-      - run: cargo +stable test --all-features
+      - name: Check out the source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Show Rust version and target
+        run: rustc +stable --version --verbose
+
+      - name: Lint with clippy, warnings are errors
+        run: cargo +stable clippy --all-targets --all-features -- -D warnings
+
+      - name: Build library, tests and examples
+        run: cargo +stable build --all-targets --all-features
+
+      - name: Run unit and download tests
+        run: cargo +stable test --all-features --lib --tests
+
+      - name: Run documentation examples
+        run: cargo +stable test --all-features --doc
