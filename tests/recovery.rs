@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use resumo::{progress_channel, DownloadOptions, Downloader, Error, ProgressFormat};
+use resumo::{progress_channel, DownloadOptions, Downloader, Error, Phase};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -368,10 +368,20 @@ async fn sync_interval_records_only_synced_bytes() {
     }
 }
 
-#[test]
-fn progress_format_fits_a_custom_subscriber() {
-    let _subscriber = tracing_subscriber::fmt()
-        .event_format(ProgressFormat::new())
-        .with_writer(std::io::stderr)
-        .finish();
+#[tokio::test]
+async fn status_callback_receives_updates_until_completion() {
+    let server = Server::start(|_, range| vec![Step::Send(respond(range, ETAG))]).await;
+    let phases = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&phases);
+    let path = destination("status");
+    Downloader::new()
+        .unwrap()
+        .download_with(
+            &server.url,
+            &path,
+            DownloadOptions::status(move |status| seen.lock().unwrap().push(status.phase)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(phases.lock().unwrap().last(), Some(&Phase::Completed));
 }
