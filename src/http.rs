@@ -30,7 +30,7 @@ pub(crate) fn plan_segments(total: u64, concurrency: usize) -> Vec<SegmentPlan> 
         return Vec::new();
     }
     let concurrency = concurrency.max(1);
-    let count = concurrency.min(total as usize).max(1);
+    let count = (concurrency as u64).min(total) as usize;
     let size = total.div_ceil(count as u64);
     let mut segments = Vec::with_capacity(count);
     let mut start = 0_u64;

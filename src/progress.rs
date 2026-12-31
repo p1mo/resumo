@@ -28,6 +28,7 @@ thread_local! {
 
 /// Where progress goes. The default is [`Progress::Off`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Progress {
     /// No progress output.
     Off,
@@ -44,6 +45,7 @@ pub enum Progress {
 
 /// What the current update means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Phase {
     /// Bytes are still moving.
     Downloading,
@@ -73,6 +75,7 @@ impl Phase {
 
 /// One progress sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProgressUpdate {
     /// Destination file name, not the full URL.
     pub name: String,
@@ -128,9 +131,7 @@ pub(crate) fn sample(
         if bytes_per_sec == 0 {
             None
         } else {
-            Some(Duration::from_secs_f64(
-                remaining as f64 / bytes_per_sec as f64,
-            ))
+            Duration::try_from_secs_f64(remaining as f64 / bytes_per_sec as f64).ok()
         }
     });
     ProgressUpdate {

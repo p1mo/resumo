@@ -8,6 +8,7 @@ use reqwest::StatusCode;
 /// Retryable variants ([`Error::is_retryable`]) leave a partial file and a
 /// state sidecar, so calling [`crate::Downloader::download`] again resumes.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// Filesystem failure while reading or writing the partial file or state.
     #[error(transparent)]
@@ -50,6 +51,9 @@ pub enum Error {
     #[error("worker failed: {0}")]
     Worker(String),
 
+    #[error("another download is already writing to this destination")]
+    DestinationBusy,
+
     /// State or a header was present but not usable.
     #[error("{0}")]
     Invalid(&'static str),
@@ -85,6 +89,7 @@ impl Error {
             | Self::Empty
             | Self::Cancelled
             | Self::Worker(_)
+            | Self::DestinationBusy
             | Self::Invalid(_) => false,
         }
     }

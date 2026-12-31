@@ -87,6 +87,29 @@ jobs:
         if: ${{ always() }}
         run: bash .github/scripts/report.sh summary "Results on ${{ matrix.name }}" stable
 
+  release:
+    name: Check documentation and package
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build documentation without warnings
+        run: bash .github/scripts/report.sh step "Documentation" cargo +stable doc --no-deps --all-features
+
+      - name: Verify the crate can be published
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/report.sh step "Publish dry run" cargo +stable publish --dry-run
+
+      - name: Publish the job summary
+        if: ${{ always() }}
+        run: bash .github/scripts/report.sh summary "Documentation and package" stable
+
   minimum-rust:
     name: Build with minimum supported Rust 1.85
     runs-on: ubuntu-latest

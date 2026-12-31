@@ -1,11 +1,12 @@
 //! Parallel range transfer with a single-connection fallback.
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{self, IoSlice, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -30,6 +31,28 @@ use crate::state::{
 use crate::{DownloadOptions, DownloadReport, Progress};
 
 const WRITE_BUFFER: usize = 512 * 1024;
+
+static ACTIVE: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+struct Claim(PathBuf);
+
+impl Claim {
+    fn new(destination: &Path) -> Result<Self, Error> {
+        let path = std::path::absolute(destination)?;
+        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(path.clone()) {
+            return Err(Error::DestinationBusy);
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.0);
+    }
+}
 
 struct LiveSegment {
     start: u64,
@@ -132,6 +155,11 @@ pub(crate) async fn download(
 ) -> Result<DownloadReport, Error> {
     let partial = append_suffix(destination, ".part");
     let state_path = append_suffix(destination, ".state.json");
+    let _claim = Claim::new(destination)?;
+
+    if destination.is_dir() {
+        return Err(Error::Invalid("destination is a directory"));
+    }
 
     if file_is_present(destination) {
         let bytes = file_size(destination).unwrap_or(0);
@@ -209,9 +237,37 @@ async fn run_round(
                 false,
             )
             .await?;
-            drive(transfer, destination, run_segments).await
+            match drive(transfer, destination, run_segments).await {
+                Err(Error::RangesIgnored) => {
+                    single_connection(client, url, destination, partial, state_path, options).await
+                }
+                other => other,
+            }
         }
     }
+}
+
+async fn single_connection(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    partial: &Path,
+    state_path: &Path,
+    options: &DownloadOptions,
+) -> Result<DownloadReport, Error> {
+    let partial_buf = partial.to_path_buf();
+    let state_buf = state_path.to_path_buf();
+    blocking(move || clear_partial(&partial_buf, &state_buf)).await??;
+    let single = options.clone().with_concurrency(1);
+    Box::pin(fresh(
+        client,
+        url,
+        destination,
+        partial,
+        state_path,
+        &single,
+    ))
+    .await
 }
 
 async fn finish_existing(
@@ -281,20 +337,7 @@ async fn fresh(
         .await?;
         return match drive(transfer, destination, run_segments).await {
             Err(Error::RangesIgnored) => {
-                let partial_buf = partial.to_path_buf();
-                let state_buf = state_path.to_path_buf();
-                blocking(move || clear_partial(&partial_buf, &state_buf)).await??;
-                let mut single = options.clone();
-                single.concurrency = 1;
-                Box::pin(fresh(
-                    client,
-                    url,
-                    destination,
-                    partial,
-                    state_path,
-                    &single,
-                ))
-                .await
+                single_connection(client, url, destination, partial, state_path, options).await
             }
             other => other,
         };
@@ -704,18 +747,14 @@ async fn download_segment_once(
             return Err(Error::RemoteChanged);
         }
         if !covers_all {
-            if transfer.segments.len() > 1 {
-                return Err(if cursor == 0 {
-                    Error::RangesIgnored
-                } else {
-                    Error::RemoteChanged
-                });
-            }
             let headers = response.headers();
             if strong_etag(headers) != transfer.etag
                 || last_modified(headers) != transfer.last_modified
             {
                 return Err(Error::RemoteChanged);
+            }
+            if transfer.segments.len() > 1 {
+                return Err(Error::RangesIgnored);
             }
             restart(transfer, segment).await?;
         }
@@ -1038,7 +1077,16 @@ async fn emit_phase(transfer: &Transfer, phase: Phase) {
     progress::emit(&transfer.options.progress, update).await;
 }
 
+#[cfg(windows)]
 fn write_chunks(mut file: &File, chunks: &[Bytes], offset: u64) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&chunks.concat())
+}
+
+#[cfg(not(windows))]
+fn write_chunks(mut file: &File, chunks: &[Bytes], offset: u64) -> io::Result<()> {
+    use std::io::IoSlice;
+
     file.seek(SeekFrom::Start(offset))?;
     let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
     let mut remaining = slices.as_mut_slice();
